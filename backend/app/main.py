@@ -26,8 +26,6 @@ import json
 import logging
 import random
 import requests
-import pandas_datareader as pdr
-from pandas_datareader import data as web
 from app.services.crypto_service import CryptoService
 from logging.config import dictConfig
 from app.middleware.security import RateLimitMiddleware, APIKeyMiddleware
