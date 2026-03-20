@@ -118,6 +118,11 @@ async def health_check():
     }
 
 
+def get_alternative_stock_data(tickers, start_date, end_date):
+    """Stub — returns empty DataFrame so caller falls back to simple analysis."""
+    return pd.DataFrame()
+
+
 def download_market_data(unique_tickers, start_date, end_date, max_retries=3):
     """Download market data with retries."""
     yahoo_data = pd.DataFrame()
@@ -1090,13 +1095,15 @@ async def analyze_portfolio_simple(request: Portfolio):
         asset_metrics = {ticker: generate_ticker_metrics(ticker) for ticker in request.tickers}
         
         # Generate mock portfolio weights based on risk tolerance
+        _risk_map = {"conservative": 0.3, "moderate": 0.5, "aggressive": 0.7}
+        _risk_float = _risk_map.get(str(request.risk_tolerance).lower(), 0.5) if isinstance(request.risk_tolerance, str) else float(request.risk_tolerance)
         total_weight = 1.0
         weights = []
         remaining_tickers = len(request.tickers)
 
         for ticker in request.tickers[:-1]:
             # Allocate a portion of the remaining weight
-            weight = total_weight * (1 - request.risk_tolerance) / remaining_tickers
+            weight = total_weight * (1 - _risk_float) / remaining_tickers
             weights.append(weight)
             total_weight -= weight
             remaining_tickers -= 1
