@@ -68,7 +68,9 @@ required_env_vars = [
 
 missing_vars = [var for var in required_env_vars if not os.getenv(var)]
 if missing_vars:
-    raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
+    raise ValueError(
+    f"Missing required environment variables: {
+        ', '.join(missing_vars)}")
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -100,11 +102,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 class HealthCheck(BaseModel):
     """Response model for health check endpoint."""
     status: str
     version: str
     environment: str
+
 
 @app.get("/health", response_model=HealthCheck)
 async def health_check():
@@ -115,32 +119,46 @@ async def health_check():
         "environment": os.getenv("ENV", "development")
     }
 
+
 def download_market_data(unique_tickers, start_date, end_date, max_retries=3):
     """Download market data with retries."""
     yahoo_data = pd.DataFrame()
     retry_delay = 1
     yahoo_success = False
     data_source = "yahoo_finance"  # Initialize data source
-    
+
     for attempt in range(max_retries):
         try:
-            print(f"Downloading market data from Yahoo Finance (attempt {attempt+1}/{max_retries})...")
+            print(
+    f"Downloading market data from Yahoo Finance (attempt {
+        attempt + 1}/{max_retries})...")
             try:
-                yahoo_data = yf.download(unique_tickers, start=start_date, end=end_date, progress=False)["Adj Close"]
+                yahoo_data = yf.download(
+    unique_tickers,
+    start=start_date,
+    end=end_date,
+     progress=False)["Adj Close"]
             except KeyError as e:
                 if str(e) == "'Adj Close'":
                     print("Adj Close not available, falling back to Close prices")
-                    yahoo_data = yf.download(unique_tickers, start=start_date, end=end_date, progress=False)["Close"]
+                    yahoo_data = yf.download(
+    unique_tickers,
+    start=start_date,
+    end=end_date,
+     progress=False)["Close"]
                 else:
                     raise e
-            
+
             if yahoo_data.empty:
                 print("Batch download failed, trying individual downloads...")
-                yahoo_data = pd.DataFrame(index=pd.date_range(start=start_date, end=end_date))
-                
+                yahoo_data = pd.DataFrame(
+    index=pd.date_range(
+        start=start_date, end=end_date))
+
                 for ticker in unique_tickers:
                     try:
-                        ticker_data = yf.download(ticker, start=start_date, end=end_date, progress=False)
+                        ticker_data = yf.download(
+    ticker, start=start_date, end=end_date, progress=False)
                         if not ticker_data.empty:
                             if "Adj Close" in ticker_data.columns:
                                 yahoo_data[ticker] = ticker_data["Adj Close"]
@@ -151,18 +169,20 @@ def download_market_data(unique_tickers, start_date, end_date, max_retries=3):
                             print(f"No data available for {ticker}")
                     except Exception as ticker_e:
                         print(f"Error downloading {ticker}: {str(ticker_e)}")
-            
+
             if not yahoo_data.empty and len(yahoo_data.columns) > 0:
                 yahoo_success = True
                 return yahoo_data, data_source
-            
+
             if attempt < max_retries - 1:
-                print(f"No data downloaded. Retrying {attempt + 1}/{max_retries}...")
+                print(
+    f"No data downloaded. Retrying {
+        attempt + 1}/{max_retries}...")
                 time.sleep(retry_delay)
                 retry_delay *= 2
             else:
                 print("All Yahoo Finance attempts failed")
-                
+
         except Exception as e:
             print(f"Error downloading data from Yahoo Finance: {str(e)}")
             if attempt < max_retries - 1:
@@ -171,8 +191,9 @@ def download_market_data(unique_tickers, start_date, end_date, max_retries=3):
                 retry_delay *= 2
             else:
                 print("All Yahoo Finance attempts failed")
-    
+
     return yahoo_data, data_source
+
 
 @app.get("/readiness")
 async def readiness_check():
@@ -182,11 +203,11 @@ async def readiness_check():
         "database": "not_configured",
         "api": "healthy"
     }
-    
+
     try:
         # Get trading credentials with proper headers
         creds = get_trading_credentials()
-        
+
         # Test Alpaca connection using the SDK
         try:
             # Initialize trading client with paper trading enabled
@@ -196,7 +217,7 @@ async def readiness_check():
                 paper=creds["is_paper"],
                 url_override=creds["url_override"]
             )
-            
+
             # Try to get account info
             account = trading_client.get_account()
             if account:
@@ -221,14 +242,14 @@ async def readiness_check():
                     "message": f"Alpaca API connection failed: {str(e)}"
                 }
             )
-        
+
         # All checks passed
         return {
             "status": "ready",
             "services": services_status,
             "timestamp": datetime.now().isoformat()
         }
-        
+
     except HTTPException as he:
         raise he
     except Exception as e:
@@ -242,21 +263,24 @@ async def readiness_check():
             }
         )
 
+
 @app.get("/account")
 async def get_account():
     """Get account information."""
     try:
         # Get trading credentials based on mode
         creds = get_trading_credentials()
-        logger.info(f"Using trading mode: {'paper' if creds['is_paper'] else 'live'}")
-        
+        logger.info(
+    f"Using trading mode: {
+        'paper' if creds['is_paper'] else 'live'}")
+
         if not creds["api_key"] or not creds["secret_key"]:
             logger.error("Missing API credentials")
             raise HTTPException(
                 status_code=500,
                 detail="Trading credentials not properly configured"
             )
-        
+
         # Initialize trading client
         try:
             trading_client = TradingClient(
@@ -266,12 +290,15 @@ async def get_account():
                 url_override=creds["url_override"]
             )
         except Exception as client_error:
-            logger.error(f"Failed to initialize trading client: {str(client_error)}")
+            logger.error(
+    f"Failed to initialize trading client: {
+        str(client_error)}")
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to initialize trading client: {str(client_error)}"
+                detail=f"Failed to initialize trading client: {
+    str(client_error)}"
             )
-        
+
         # Get account data with retries
         try:
             account_data = get_account_data(trading_client)
@@ -284,17 +311,17 @@ async def get_account():
                 status_code=500,
                 detail=f"Error retrieving account data: {str(e)}"
             )
-        
+
         # Add trading mode and environment info to response
         account_data.update({
             "trading_mode": "paper" if creds["is_paper"] else "live",
             "environment": os.getenv("ENV", "development"),
             "timestamp": datetime.now().isoformat()
         })
-        
+
         logger.info("Successfully retrieved account data")
         return account_data
-        
+
     except HTTPException as he:
         raise he
     except Exception as e:
@@ -360,18 +387,20 @@ class RebalanceRequest(BaseModel):
     paper: bool = True  # Default to paper trading
 
 
-def calculate_portfolio_metrics(data: pd.DataFrame, weights: Dict[str, float]) -> Dict:
+def calculate_portfolio_metrics(
+    data: pd.DataFrame, weights: Dict[str, float]) -> Dict:
     """Calculate additional portfolio metrics."""
     try:
         # Calculate returns
         returns = data.pct_change().dropna()
-        
+
         # Convert weights dict to array
         weight_arr = np.array([weights[ticker] for ticker in data.columns])
-        
+
         # Get market data aligned with our date range
         try:
-            market_data = yf.download("^GSPC", start=data.index[0], end=data.index[-1])
+            market_data = yf.download(
+                "^GSPC", start=data.index[0], end=data.index[-1])
             if "Adj Close" in market_data.columns:
                 market_series = market_data["Adj Close"]
             else:
@@ -379,23 +408,25 @@ def calculate_portfolio_metrics(data: pd.DataFrame, weights: Dict[str, float]) -
             market_returns = market_series.pct_change()
         except Exception as e:
             print(
-                f"Error getting market data: {str(e)}. Using first asset as market proxy."
+                f"Error getting market data: {
+    str(e)}. Using first asset as market proxy."
             )
             # Use the first asset as a proxy for the market
             market_returns = returns.iloc[:, 0]
-        
+
         # Align market returns with asset returns
         aligned_data = pd.concat([returns, market_returns], axis=1).dropna()
         asset_returns = aligned_data[returns.columns]
-        market_returns = aligned_data.iloc[:, -1]  # Last column is market returns
-        
+        # Last column is market returns
+        market_returns = aligned_data.iloc[:, -1]
+
         # Calculate portfolio metrics
         portfolio_return = np.sum(asset_returns.mean() * weight_arr) * 252
         portfolio_vol = np.sqrt(
             np.dot(weight_arr.T, np.dot(asset_returns.cov() * 252, weight_arr))
         )
         sharpe_ratio = portfolio_return / portfolio_vol if portfolio_vol > 0 else 0
-        
+
         # Handle potential NaN or infinite values
         if np.isnan(portfolio_return) or np.isinf(portfolio_return):
             portfolio_return = 0.0
@@ -403,11 +434,11 @@ def calculate_portfolio_metrics(data: pd.DataFrame, weights: Dict[str, float]) -
             portfolio_vol = 0.0
         if np.isnan(sharpe_ratio) or np.isinf(sharpe_ratio):
             sharpe_ratio = 0.0
-        
+
         # Calculate individual asset metrics
         asset_returns_annual = asset_returns.mean() * 252
         asset_vols = asset_returns.std() * np.sqrt(252)
-        
+
         # Calculate betas
         betas = {}
         for ticker in data.columns:
@@ -418,18 +449,18 @@ def calculate_portfolio_metrics(data: pd.DataFrame, weights: Dict[str, float]) -
             if np.isnan(beta) or np.isinf(beta):
                 beta = 0.0
             betas[ticker] = beta
-        
+
         # Calculate portfolio returns for VaR and CVaR
         portfolio_returns = asset_returns.dot(weight_arr)
         var_95 = np.percentile(portfolio_returns, 5)
         cvar_95 = portfolio_returns[portfolio_returns <= var_95].mean()
-        
+
         # Handle potential NaN or infinite values
         if np.isnan(var_95) or np.isinf(var_95):
             var_95 = 0.0
         if np.isnan(cvar_95) or np.isinf(cvar_95):
             cvar_95 = 0.0
-        
+
         # Create result dictionary with safe values
         result = {
             "portfolio_metrics": {
@@ -441,26 +472,26 @@ def calculate_portfolio_metrics(data: pd.DataFrame, weights: Dict[str, float]) -
             },
             "asset_metrics": {},
         }
-        
+
         # Add asset metrics with safe values
         for ticker in data.columns:
             annual_return = float(asset_returns_annual[ticker])
             annual_vol = float(asset_vols[ticker])
             beta = float(betas[ticker])
-            
+
             # Handle potential NaN or infinite values
             if np.isnan(annual_return) or np.isinf(annual_return):
                 annual_return = 0.0
             if np.isnan(annual_vol) or np.isinf(annual_vol):
                 annual_vol = 0.0
-            
+
             result["asset_metrics"][ticker] = {
                 "annual_return": annual_return,
                 "annual_volatility": annual_vol,
                 "beta": beta,
                 "weight": float(weights[ticker]),
             }
-        
+
         return result
     except Exception as e:
         print(f"Error in calculate_portfolio_metrics: {str(e)}")
@@ -490,15 +521,22 @@ def is_crypto(ticker: str) -> bool:
     return ticker.endswith("-USD") or ticker.endswith("USDT")
 
 
-def get_asset_data(ticker: str, start_date: datetime, end_date: datetime) -> pd.Series:
+def get_asset_data(ticker: str, start_date: datetime,
+                   end_date: datetime) -> pd.Series:
     """Get asset data with special handling for crypto assets."""
     try:
         # For crypto assets, we don't need to adjust for market hours
         if is_crypto(ticker):
-            data = yf.download(ticker, start=start_date, end=end_date)["Adj Close"]
+            data = yf.download(
+    ticker,
+    start=start_date,
+     end=end_date)["Adj Close"]
         else:
             # For stocks, we need to ensure we're only looking at market hours
-            data = yf.download(ticker, start=start_date, end=end_date)["Adj Close"]
+            data = yf.download(
+    ticker,
+    start=start_date,
+     end=end_date)["Adj Close"]
             # Filter out weekend data for stocks
             data = data[data.index.dayofweek < 5]
             # Filter out data outside of market hours (9:30 AM - 4:00 PM EST)
@@ -506,10 +544,12 @@ def get_asset_data(ticker: str, start_date: datetime, end_date: datetime) -> pd.
                 (data.index.time >= pd.Timestamp("09:30").time())
                 & (data.index.time <= pd.Timestamp("16:00").time())
             ]
-        
+
         if data.empty:
-            raise HTTPException(status_code=404, detail=f"No data found for {ticker}")
-        
+            raise HTTPException(
+    status_code=404,
+     detail=f"No data found for {ticker}")
+
         return data
     except Exception as e:
         raise HTTPException(
@@ -524,7 +564,7 @@ def optimize_portfolio(
     try:
         # Create efficient frontier object
         ef = EfficientFrontier(mu, S)
-        
+
         # Optimize based on risk tolerance
         if risk_tolerance == "low":
             ef.min_volatility()
@@ -536,27 +576,27 @@ def optimize_portfolio(
             min_vol_ef = EfficientFrontier(mu, S)
             min_vol_ef.min_volatility()
             min_vol = min_vol_ef.portfolio_performance()[1]
-            
+
             # Get the max sharpe ratio volatility as a reference
             max_sharpe_ef = EfficientFrontier(mu, S)
             max_sharpe_ef.max_sharpe()
             max_sharpe_vol = max_sharpe_ef.portfolio_performance()[1]
-            
+
             # Target a volatility between min and max
             target = min_vol + (max_sharpe_vol - min_vol) * 0.5
             ef = EfficientFrontier(mu, S)  # Create a new EF object
             ef.efficient_risk(target)  # Use target without the keyword
-        
+
         # Get optimized weights
         weights = ef.clean_weights()
-        
+
         # Calculate performance metrics
         perf = ef.portfolio_performance()
         expected_return, volatility, sharpe_ratio = perf
-        
+
         # Create a simple discrete allocation
         discrete_allocation = {"shares": {}, "leftover": 0.0}
-        
+
         # Try to calculate actual discrete allocation if possible
         try:
             latest_prices = {}
@@ -567,20 +607,23 @@ def optimize_portfolio(
                         "Close"
                     ].iloc[-1]
                 except Exception as price_error:
-                    print(f"Error getting price for {ticker}: {str(price_error)}")
+                    print(
+    f"Error getting price for {ticker}: {
+        str(price_error)}")
                     latest_prices[ticker] = 100.0  # Placeholder value
-            
+
             # Calculate discrete allocation with $10,000 portfolio value
             if latest_prices:
                 da = DiscreteAllocation(
                     weights, pd.Series(latest_prices), total_portfolio_value=10000
                 )
                 allocation, leftover = da.greedy_portfolio()
-                discrete_allocation = {"shares": allocation, "leftover": leftover}
+                discrete_allocation = {
+    "shares": allocation, "leftover": leftover}
         except Exception as alloc_error:
             print(f"Error calculating discrete allocation: {str(alloc_error)}")
             # Keep the default empty discrete allocation
-            
+
             return {
             "weights": weights,
                 "metrics": {
@@ -639,27 +682,30 @@ def get_sector_constraints(
         tech_tickers = ["AAPL", "GOOGL", "MSFT", "META", "NVDA"]
         finance_tickers = ["JPM", "BAC", "GS", "MS", "V"]
         crypto_tickers = [t for t in tickers if t.endswith("-USD")]
-        
+
         constraints = {}
-        
+
         # Add tech sector constraints
         tech_indices = [i for i, t in enumerate(tickers) if t in tech_tickers]
         if tech_indices:
             constraints["tech"] = (tech_indices, (0.0, 0.4))  # Max 40% in tech
-            
+
         # Add finance sector constraints
-        finance_indices = [i for i, t in enumerate(tickers) if t in finance_tickers]
+        finance_indices = [i for i, t in enumerate(
+            tickers) if t in finance_tickers]
         if finance_indices:
             constraints["finance"] = (
                 finance_indices,
                 (0.0, 0.35),
             )  # Max 35% in finance
-            
+
         # Add crypto constraints
-        crypto_indices = [i for i, t in enumerate(tickers) if t in crypto_tickers]
+        crypto_indices = [i for i, t in enumerate(
+            tickers) if t in crypto_tickers]
         if crypto_indices:
-            constraints["crypto"] = (crypto_indices, (0.0, 0.30))  # Max 30% in crypto
-            
+            constraints["crypto"] = (
+    crypto_indices, (0.0, 0.30))  # Max 30% in crypto
+
         return constraints
     except Exception as e:
         print(f"Error creating sector constraints: {str(e)}")
@@ -673,10 +719,11 @@ def create_portfolio_result(
     port_return = float(mu.T @ weights)
     port_risk = float(np.sqrt(weights.T @ S @ weights))
     sharpe = port_return / port_risk if port_risk > 0 else 0
-    
+
     # Convert weights to dictionary
-    weights_dict = {ticker: float(weight) for ticker, weight in zip(tickers, weights)}
-    
+    weights_dict = {ticker: float(weight)
+                                  for ticker, weight in zip(tickers, weights)}
+
     return {
         "weights": weights_dict,
         "metrics": {
@@ -687,7 +734,8 @@ def create_portfolio_result(
     }
 
 
-def get_historical_performance(data: pd.DataFrame, weights: Dict[str, float]) -> Dict:
+def get_historical_performance(
+    data: pd.DataFrame, weights: Dict[str, float]) -> Dict:
     """Calculate historical performance metrics for the portfolio."""
     try:
         # Ensure we have data to work with
@@ -699,10 +747,10 @@ def get_historical_performance(data: pd.DataFrame, weights: Dict[str, float]) ->
                 "rolling_volatility": [],
                 "rolling_sharpe": [],
             }
-            
+
         # Calculate daily returns
         returns = data.pct_change().dropna()
-        
+
         # If we don't have enough data points, return empty results
         if len(returns) < 5:  # Need at least 5 days for meaningful analysis
             return {
@@ -712,60 +760,67 @@ def get_historical_performance(data: pd.DataFrame, weights: Dict[str, float]) ->
                 "rolling_volatility": [],
                 "rolling_sharpe": [],
             }
-        
-        # Convert weights dict to array matching the order of columns in returns
-        weight_arr = np.array([weights.get(ticker, 0) for ticker in returns.columns])
-        
+
+        # Convert weights dict to array matching the order of columns in
+        # returns
+        weight_arr = np.array([weights.get(ticker, 0)
+                              for ticker in returns.columns])
+
         # Normalize weights to sum to 1
         if np.sum(weight_arr) > 0:
             weight_arr = weight_arr / np.sum(weight_arr)
-        
+
         # Calculate portfolio returns
         portfolio_returns = returns.dot(weight_arr)
-        
+
         # Calculate cumulative returns (starting with $10,000)
         initial_investment = 10000
-        portfolio_values = initial_investment * (1 + portfolio_returns).cumprod()
-        
+        portfolio_values = initial_investment * \
+            (1 + portfolio_returns).cumprod()
+
         # Calculate drawdowns
         peak = portfolio_values.cummax()
         drawdowns = (portfolio_values - peak) / peak
-        
+
         # Calculate rolling metrics (30-day window)
         window = min(30, len(portfolio_returns))
-        rolling_vol = portfolio_returns.rolling(window=window).std() * np.sqrt(252)
+        rolling_vol = portfolio_returns.rolling(
+            window=window).std() * np.sqrt(252)
         risk_free_rate = 0.02 / 252  # Assuming 2% annual risk-free rate
         rolling_sharpe = (
             (portfolio_returns.rolling(window=window).mean() - risk_free_rate)
             / portfolio_returns.rolling(window=window).std()
             * np.sqrt(252)
         )
-        
+
         # Replace NaN and infinite values
         portfolio_values = portfolio_values.replace([np.inf, -np.inf], np.nan).fillna(
             initial_investment
         )
         drawdowns = drawdowns.replace([np.inf, -np.inf], np.nan).fillna(0)
         rolling_vol = rolling_vol.replace([np.inf, -np.inf], np.nan).fillna(0)
-        rolling_sharpe = rolling_sharpe.replace([np.inf, -np.inf], np.nan).fillna(0)
-        
+        rolling_sharpe = rolling_sharpe.replace(
+            [np.inf, -np.inf], np.nan).fillna(0)
+
         # Convert to lists for JSON serialization
         dates = returns.index.strftime("%Y-%m-%d").tolist()
         portfolio_values_list = portfolio_values.tolist()
         drawdowns_list = drawdowns.tolist()
         rolling_vol_list = rolling_vol.tolist()
         rolling_sharpe_list = rolling_sharpe.tolist()
-        
+
         # Final check for any remaining non-finite values
         portfolio_values_list = [
             0 if not np.isfinite(x) else x for x in portfolio_values_list
         ]
-        drawdowns_list = [0 if not np.isfinite(x) else x for x in drawdowns_list]
-        rolling_vol_list = [0 if not np.isfinite(x) else x for x in rolling_vol_list]
+        drawdowns_list = [0 if not np.isfinite(
+            x) else x for x in drawdowns_list]
+        rolling_vol_list = [0 if not np.isfinite(
+            x) else x for x in rolling_vol_list]
         rolling_sharpe_list = [
             0 if not np.isfinite(x) else x for x in rolling_sharpe_list
         ]
-        
+
         return {
             "dates": dates,
             "portfolio_values": portfolio_values_list,
@@ -803,23 +858,23 @@ async def analyze_portfolio(request: Portfolio):
     """Analyze a portfolio using historical data and optimization techniques."""
     try:
         print(f"Analyzing portfolio for tickers: {request.tickers}")
-        
+
         # Initialize variables
         yahoo_success = False
         data_source = "multiple_sources"
         combined_data = pd.DataFrame()
-        
+
         # Get unique tickers (handle potential duplicates)
         unique_tickers = list(set(request.tickers))
-        
+
         # Set date range
-            end_date = datetime.now()
+        end_date = datetime.now()
         start_date = end_date - timedelta(days=365)  # 1 year of data
-        
+
         # Retry parameters
         max_retries = 3
         retry_delay = 1  # Initial delay in seconds
-        
+
         # Try to download data from Yahoo Finance with retries
         for attempt in range(max_retries):
             try:
@@ -831,12 +886,12 @@ async def analyze_portfolio(request: Portfolio):
                     progress=False,
                     group_by="ticker",
                 )
-                
+
                 if isinstance(yahoo_data, pd.DataFrame) and not yahoo_data.empty:
                     # Single ticker case
                     if "Adj Close" in yahoo_data.columns:
                         yahoo_data = yahoo_data["Adj Close"]
-        else:
+                    else:
                         yahoo_data = yahoo_data["Close"]
                     yahoo_data = pd.DataFrame(yahoo_data)  # Convert Series to DataFrame
                     yahoo_success = True
@@ -1038,13 +1093,13 @@ async def analyze_portfolio_simple(request: Portfolio):
         
         # Generate mock portfolio weights based on risk tolerance
         total_weight = 1.0
-                weights = []
+        weights = []
         remaining_tickers = len(request.tickers)
-        
+
         for ticker in request.tickers[:-1]:
             # Allocate a portion of the remaining weight
             weight = total_weight * (1 - request.risk_tolerance) / remaining_tickers
-                    weights.append(weight)
+            weights.append(weight)
             total_weight -= weight
             remaining_tickers -= 1
         
@@ -1192,13 +1247,12 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
                         side = OrderSide.BUY if difference > 0 else OrderSide.SELL
                         
                         # Use notional for fractional shares
-                    order_data = MarketOrderRequest(
-                        symbol=symbol,
-                            notional=abs(difference),  # Use dollar amount instead of shares
-                        side=side,
-                        time_in_force=TimeInForce.DAY
-                    )
-                    
+                        order_data = MarketOrderRequest(
+                            symbol=symbol,
+                            notional=abs(difference),
+                            side=side,
+                            time_in_force=TimeInForce.DAY
+                        )
                         order = trading_client.submit_order(order_data)
                         trades.append({
                             "symbol": symbol,
@@ -1210,10 +1264,10 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
                             "status": order.status
                         })
                         logger.info(f"Placed {side.value} order for ${abs(difference):.2f} of {symbol} ({shares:.6f} shares)")
-                    except Exception as e:
+            except Exception as e:
                 logger.error(f"Error processing stock order for {symbol}: {str(e)}")
                 trades.append({
-                            "symbol": symbol,
+                    "symbol": symbol,
                     "error": str(e),
                     "type": "stock",
                     "status": "failed"
@@ -1261,7 +1315,7 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
                             "status": order.status
                         })
                         logger.info(f"Placed {side.value} order for ${abs(difference):.2f} of {symbol} ({qty:.8f} units)")
-    except Exception as e:
+            except Exception as e:
                 logger.error(f"Error processing crypto order for {symbol}: {str(e)}")
                 trades.append({
                     "symbol": symbol,

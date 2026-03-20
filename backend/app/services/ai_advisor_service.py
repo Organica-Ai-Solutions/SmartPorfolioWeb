@@ -7,14 +7,18 @@ import httpx
 import numpy as np
 from cryptography.fernet import Fernet
 import logging
+import anthropic
+
+logger = logging.getLogger(__name__)
 
 class AIAdvisorService:
     def __init__(self):
         # Generate encryption key for data anonymization
         self.encryption_key = Fernet.generate_key()
         self.cipher_suite = Fernet(self.encryption_key)
-        self.api_key = os.getenv("DEEPSEEK_API_KEY")
-        self.api_url = os.getenv("DEEPSEEK_API_URL", "https://api.deepseek.com/v1")
+        # Claude (Anthropic) replaces DeepSeek
+        self.claude = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+        self.model = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5")
         
     def _anonymize_data(self, data: Dict) -> Dict:
         """Anonymize sensitive portfolio data."""
@@ -69,103 +73,67 @@ class AIAdvisorService:
         return deanonymized
 
     async def get_portfolio_advice(self, portfolio_data: Dict) -> Dict:
-        """Get AI-powered portfolio advice with anonymized data."""
+        """Get AI-powered portfolio advice via Claude."""
         try:
-            # Anonymize data before sending to API
             anonymized_data = self._anonymize_data(portfolio_data)
-            
-            # Check if proxy is enabled
-            use_proxy = os.getenv("USE_TOR_PROXY", "false").lower() == "true"
-            
-            # Prepare request with proxy settings if enabled
-            client_kwargs = {
-                "timeout": 30.0
-            }
-            
-            if use_proxy:
-                client_kwargs["proxies"] = {
-                    "http://": "socks5://localhost:9050",
-                    "https://": "socks5://localhost:9050"
-                }
-            
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                response = await client.post(
-                    f"{self.api_url}/portfolio/analyze",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json"
-                    },
-                    json=anonymized_data
-                )
-                
-                if response.status_code != 200:
-                    raise Exception(f"API request failed: {response.text}")
-                
-                # De-anonymize the response
-                ai_advice = self._deanonymize_data(response.json())
-                
-                return {
-                    "recommendations": ai_advice.get("recommendations", []),
-                    "risk_analysis": ai_advice.get("risk_analysis", {}),
-                    "market_insights": ai_advice.get("market_insights", {}),
-                    "timestamp": datetime.now().isoformat()
-                }
-                
-        except Exception as e:
-            print(f"Error getting AI advice: {str(e)}")
+            prompt = (
+                "You are an institutional portfolio advisor. Analyze this portfolio and respond with ONLY a JSON object.\n\n"
+                f"Portfolio data:\n{json.dumps(anonymized_data, indent=2)}\n\n"
+                'Respond with ONLY this JSON (no surrounding text):\n'
+                '{"recommendations": ["...", "..."], "risk_analysis": {"summary": "...", "key_risks": ["..."]}, '
+                '"market_insights": {"outlook": "...", "opportunities": ["..."], "risks": ["..."]}}'
+            )
+            response = self.claude.messages.create(
+                model=self.model,
+                max_tokens=1024,
+                temperature=0.2,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            text = response.content[0].text.strip()
+            import re
+            match = re.search(r'\{.*\}', text, re.DOTALL)
+            ai_advice = json.loads(match.group(0)) if match else {}
             return {
-                "error": "Failed to get AI recommendations",
-                "timestamp": datetime.now().isoformat()
+                "recommendations": ai_advice.get("recommendations", []),
+                "risk_analysis": ai_advice.get("risk_analysis", {}),
+                "market_insights": ai_advice.get("market_insights", {}),
+                "timestamp": datetime.now().isoformat(),
             }
+        except Exception as e:
+            logger.error(f"Error getting AI advice: {e}")
+            return {"error": "Failed to get AI recommendations", "timestamp": datetime.now().isoformat()}
 
     async def get_market_regime_prediction(self, market_data: Dict) -> Dict:
-        """Get AI prediction of market regime with anonymized data."""
+        """Get AI prediction of market regime via Claude."""
         try:
-            # Anonymize market data
             anonymized_data = self._anonymize_data(market_data)
-            
-            # Check if proxy is enabled
-            use_proxy = os.getenv("USE_TOR_PROXY", "false").lower() == "true"
-            
-            # Prepare request with proxy settings if enabled
-            client_kwargs = {
-                "timeout": 30.0
-            }
-            
-            if use_proxy:
-                client_kwargs["proxies"] = {
-                    "http://": "socks5://localhost:9050",
-                    "https://": "socks5://localhost:9050"
-                }
-            
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                response = await client.post(
-                    f"{self.api_url}/market/regime",
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json"
-                    },
-                    json=anonymized_data
-                )
-                
-                if response.status_code != 200:
-                    raise Exception(f"API request failed: {response.text}")
-                
-                prediction = self._deanonymize_data(response.json())
-                
-                return {
-                    "regime": prediction.get("regime"),
-                    "confidence": prediction.get("confidence"),
-                    "indicators": prediction.get("indicators", {}),
-                    "timestamp": datetime.now().isoformat()
-                }
-                
-        except Exception as e:
-            print(f"Error getting market regime prediction: {str(e)}")
+            prompt = (
+                "You are a quantitative market analyst. Classify the current market regime from this data "
+                "and respond with ONLY a JSON object.\n\n"
+                f"Market data:\n{json.dumps(anonymized_data, indent=2)}\n\n"
+                'Respond with ONLY this JSON:\n'
+                '{"regime": "bull_market|bear_market|high_volatility|normal|risk_off", '
+                '"confidence": 0.0-1.0, "indicators": {"trend": "...", "volatility": "...", "momentum": "..."}}'
+            )
+            response = self.claude.messages.create(
+                model=self.model,
+                max_tokens=512,
+                temperature=0.1,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            text = response.content[0].text.strip()
+            import re
+            match = re.search(r'\{.*\}', text, re.DOTALL)
+            prediction = json.loads(match.group(0)) if match else {}
             return {
-                "error": "Failed to get market regime prediction",
-                "timestamp": datetime.now().isoformat()
+                "regime": prediction.get("regime", "normal"),
+                "confidence": prediction.get("confidence", 0.5),
+                "indicators": prediction.get("indicators", {}),
+                "timestamp": datetime.now().isoformat(),
             }
+        except Exception as e:
+            logger.error(f"Error getting market regime prediction: {e}")
+            return {"error": "Failed to get market regime prediction", "timestamp": datetime.now().isoformat()}
 
     async def get_portfolio_metrics(self, portfolio_data: Dict) -> Dict:
         """Get advanced portfolio metrics with AI insights."""
