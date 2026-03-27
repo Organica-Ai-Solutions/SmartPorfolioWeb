@@ -252,7 +252,6 @@ class MLIntelligenceService:
                                 'r2_score': score,
                                 'mse': mse,
                                 'mae': mae,
-                                'model': model
                             }
                             
                             if score > best_score:
@@ -642,10 +641,12 @@ class MLIntelligenceService:
         """Prepare training data for a symbol."""
         try:
             # Get price data
-            data = yf.download(symbol, period=f"{lookback_days + 100}d", progress=False)
-            
+            data = yf.download(symbol, period=f"{lookback_days + 100}d", progress=False, auto_adjust=True)
             if data.empty:
                 return None
+            # Flatten MultiIndex columns produced by modern yfinance: ('Close','AAPL') → 'Close'
+            if isinstance(data.columns, __import__('pandas').MultiIndex):
+                data.columns = [col[0] for col in data.columns]
             
             # Calculate technical indicators
             data = self._add_technical_indicators(data)
@@ -823,10 +824,11 @@ class MLIntelligenceService:
         """Get current feature data for prediction."""
         try:
             # Get recent data
-            data = yf.download(symbol, period="60d", progress=False)
-            
+            data = yf.download(symbol, period="60d", progress=False, auto_adjust=True)
             if data.empty:
                 return None
+            if isinstance(data.columns, __import__('pandas').MultiIndex):
+                data.columns = [col[0] for col in data.columns]
             
             # Add features
             data = self._add_technical_indicators(data)
@@ -973,21 +975,24 @@ class MLIntelligenceService:
         """Prepare data for regime analysis."""
         try:
             # Get market data (SPY as proxy)
-            spy_data = yf.download("SPY", period=f"{lookback_days + 50}d", progress=False)
-            
+            spy_data = yf.download("SPY", period=f"{lookback_days + 50}d", progress=False, auto_adjust=True)
             if spy_data.empty:
                 return None
-            
+            if isinstance(spy_data.columns, __import__('pandas').MultiIndex):
+                spy_data.columns = [col[0] for col in spy_data.columns]
+
             # Calculate regime features
             regime_data = pd.DataFrame(index=spy_data.index)
-            
+
             # Returns and volatility
             regime_data['market_return'] = spy_data['Close'].pct_change()
             regime_data['market_volatility'] = regime_data['market_return'].rolling(20).std()
-            
+
             # Try to get bonds data for correlation
             try:
-                bond_data = yf.download("TLT", period=f"{lookback_days + 50}d", progress=False)
+                bond_data = yf.download("TLT", period=f"{lookback_days + 50}d", progress=False, auto_adjust=True)
+                if isinstance(bond_data.columns, __import__('pandas').MultiIndex):
+                    bond_data.columns = [col[0] for col in bond_data.columns]
                 bond_returns = bond_data['Close'].pct_change()
                 regime_data['correlation_spy_bonds'] = regime_data['market_return'].rolling(60).corr(bond_returns)
             except:

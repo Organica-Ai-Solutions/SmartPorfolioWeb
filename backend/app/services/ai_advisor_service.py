@@ -18,7 +18,12 @@ class AIAdvisorService:
         self.cipher_suite = Fernet(self.encryption_key)
         # Claude (Anthropic) replaces DeepSeek
         self.claude = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-        self.model = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5")
+        # Respect paper/live model env vars consistent with AlphaCortex
+        _paper = os.getenv("PAPER_TRADING", "true").lower() == "true"
+        self.model = os.getenv(
+            "CLAUDE_MODEL_PAPER" if _paper else "CLAUDE_MODEL_PRODUCTION",
+            os.getenv("CLAUDE_MODEL", "claude-haiku-4-5-20251001"),
+        )
         
     def _anonymize_data(self, data: Dict) -> Dict:
         """Anonymize sensitive portfolio data."""

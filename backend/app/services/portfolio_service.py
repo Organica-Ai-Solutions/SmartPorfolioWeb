@@ -82,7 +82,8 @@ class PortfolioService:
             # Determine if portfolio is crypto-heavy
             crypto_count = sum(1 for ticker in data.columns if ticker.endswith('-USD'))
             benchmark = '^GSPC' if crypto_count < len(data.columns) / 2 else 'BTC-USD'
-            benchmark_data = yf.download(benchmark, start=data.index[0], end=data.index[-1])['Adj Close']
+            _braw = yf.download(benchmark, start=data.index[0], end=data.index[-1], auto_adjust=True, progress=False)
+            benchmark_data = _braw['Close'].squeeze() if isinstance(_braw.columns, __import__('pandas').MultiIndex) else _braw.get('Close', _braw.get('Adj Close'))
             benchmark_returns = benchmark_data.pct_change().fillna(0)
             tracking_error = np.std(portfolio_returns - benchmark_returns) * np.sqrt(252)
         except Exception:
@@ -204,7 +205,11 @@ class PortfolioService:
         # Download data
         data = pd.DataFrame()
         for ticker in tickers:
-            stock_data = yf.download(ticker, start=start_date, end=end_date)['Adj Close']
+            _raw = yf.download(ticker, start=start_date, end=end_date, auto_adjust=True, progress=False)
+            if isinstance(_raw.columns, __import__('pandas').MultiIndex):
+                stock_data = _raw[('Close', ticker)] if ('Close', ticker) in _raw.columns else _raw['Close'].squeeze()
+            else:
+                stock_data = _raw.get('Close', _raw.get('Adj Close'))
             data[ticker] = stock_data
         
         # Calculate expected returns and covariance

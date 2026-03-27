@@ -588,20 +588,27 @@ class AdvancedOptimizationService:
             for ticker in tickers:
                 try:
                     ticker_data = yf.download(
-                        ticker, 
-                        start=start_date, 
-                        end=end_date, 
-                        progress=False
+                        ticker,
+                        start=start_date,
+                        end=end_date,
+                        progress=False,
+                        auto_adjust=True,
                     )
-                    if not ticker_data.empty and 'Adj Close' in ticker_data.columns:
-                        data[ticker] = ticker_data['Adj Close']
-                    elif not ticker_data.empty and 'Close' in ticker_data.columns:
+                    if ticker_data.empty:
+                        continue
+                    # Modern yfinance (0.2+) returns MultiIndex columns: ('Close', 'AAPL')
+                    if isinstance(ticker_data.columns, pd.MultiIndex):
+                        if ('Close', ticker) in ticker_data.columns:
+                            data[ticker] = ticker_data[('Close', ticker)]
+                    elif 'Close' in ticker_data.columns:
                         data[ticker] = ticker_data['Close']
+                    elif 'Adj Close' in ticker_data.columns:
+                        data[ticker] = ticker_data['Adj Close']
                 except Exception as e:
                     logger.warning(f"Could not download data for {ticker}: {str(e)}")
-            
-            # Forward fill missing data
-            data = data.fillna(method='ffill').dropna()
+
+            # Forward fill missing data (ffill() replaces deprecated fillna(method=))
+            data = data.ffill().dropna()
             
             return data
             

@@ -96,11 +96,16 @@ class ExecutionService:
     """Advanced execution service with VWAP/TWAP algorithms and smart order routing."""
     
     def __init__(self):
-        from app.utils.trading import get_alpaca_credentials
-        
+        from app.utils.trading import get_trading_credentials
+        import os
+
+        creds = get_trading_credentials()
+        api_key    = creds["api_key"]
+        secret_key = creds["secret_key"]
+        is_paper   = creds["is_paper"]
+
         # Initialize Alpaca clients
-        api_key, secret_key, base_url = get_alpaca_credentials()
-        self.trading_client = TradingClient(api_key, secret_key, paper=True)
+        self.trading_client = TradingClient(api_key, secret_key, paper=is_paper)
         self.data_client = StockHistoricalDataClient(api_key, secret_key)
         
         # Execution venues (simplified for demonstration)
@@ -851,23 +856,15 @@ class ExecutionService:
                     limit_price=limit_price
                 )
             
-            # Submit order (commented out for testing)
-            # order_response = self.trading_client.submit_order(order_request)
-            
-            # Simulate successful execution for testing
-            order_response = {
-                "id": f"simulated_{slice_order.slice_id}",
-                "status": "accepted",
-                "filled_qty": slice_order.quantity,
-                "filled_avg_price": await self._get_current_price(slice_order.symbol)
-            }
-            
-            logger.info(f"Slice {slice_order.slice_id} executed successfully")
-            
+            # Submit order to Alpaca
+            order_response = self.trading_client.submit_order(order_request)
+
+            logger.info(f"Slice {slice_order.slice_id} submitted: id={order_response.id} status={order_response.status}")
+
             return {
                 "success": True,
                 "slice_id": slice_order.slice_id,
-                "execution_id": order_response.get("id"),
+                "execution_id": str(order_response.id),
                 "venue": slice_order.venue,
                 "filled_quantity": slice_order.quantity,
                 "timestamp": datetime.now().isoformat()

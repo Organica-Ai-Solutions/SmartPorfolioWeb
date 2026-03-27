@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Dict, Optional, Tuple, Any
+import asyncio
 import os
 from datetime import datetime, timedelta
 import yfinance as yf
@@ -1203,11 +1204,24 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
         
         # Get account data
         account_data = get_account_data(trading_client)
-        
+
         # Extract account information
-        buying_power = float(account_data["buying_power"])
-        equity = float(account_data["equity"])
-        
+        buying_power  = float(account_data["buying_power"])
+        equity        = float(account_data["equity"])
+        last_equity   = float(account_data.get("last_equity", equity))
+
+        # ── Circuit breaker: daily loss limit ────────────────────────────────
+        max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_USD", "500"))
+        daily_pnl      = equity - last_equity
+        if daily_pnl < -max_daily_loss:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Daily loss circuit breaker: P&L ${daily_pnl:.2f} exceeds -${max_daily_loss:.2f} limit. Trading halted for today."
+            )
+
+        # ── Per-order size cap ────────────────────────────────────────────────
+        max_single_order = float(os.getenv("MAX_SINGLE_ORDER_USD", "500"))
+
         # Validate buying power
         if buying_power < 1:
             raise HTTPException(
@@ -1245,28 +1259,31 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
                     request_params = StockLatestQuoteRequest(symbol_or_symbols=symbol)
                     latest_quote = trading_client.get_stock_latest_quote(request_params)
                     price = float(latest_quote[symbol].ask_price)  # Use ask price for buying
-                    
+
+                    # Cap order size to MAX_SINGLE_ORDER_USD
+                    order_notional = min(abs(difference), max_single_order)
+
                     # Calculate fractional shares (round to 6 decimal places for precision)
-                    shares = round(abs(difference / price), 6)
+                    shares = round(order_notional / price, 6)
                     if shares > 0:
                         side = OrderSide.BUY if difference > 0 else OrderSide.SELL
-                        
+
                         # Use notional for fractional shares
                         order_data = MarketOrderRequest(
                             symbol=symbol,
-                            notional=abs(difference),
+                            notional=order_notional,
                             side=side,
                             time_in_force=TimeInForce.DAY
                         )
                         order = trading_client.submit_order(order_data)
                         trades.append({
                             "symbol": symbol,
-                            "notional": abs(difference),
+                            "notional": order_notional,
                             "estimated_shares": shares,
                             "side": side.value,
                             "type": "stock",
-                            "order_id": order.id,
-                            "status": order.status
+                            "order_id": str(order.id),
+                            "status": str(order.status)
                         })
                         logger.info(f"Placed {side.value} order for ${abs(difference):.2f} of {symbol} ({shares:.6f} shares)")
             except Exception as e:
@@ -1295,29 +1312,32 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
                     )
                     bars = crypto_client.get_crypto_bars(request)
                     price = float(bars[symbol][-1].close)
-                    
+
+                    # Cap order size to MAX_SINGLE_ORDER_USD
+                    order_notional = min(abs(difference), max_single_order)
+
                     # Calculate quantity (round to 8 decimal places for crypto)
-                    qty = round(abs(difference / price), 8)
+                    qty = round(order_notional / price, 8)
                     if qty > 0:
                         side = OrderSide.BUY if difference > 0 else OrderSide.SELL
-                        
+
                         # Use notional for crypto as well
                         order_data = MarketOrderRequest(
                             symbol=symbol,
-                            notional=abs(difference),  # Use dollar amount instead of quantity
+                            notional=order_notional,
                             side=side,
                             time_in_force=TimeInForce.DAY
                         )
-                        
+
                         order = trading_client.submit_order(order_data)
                         trades.append({
                             "symbol": symbol,
-                            "notional": abs(difference),
+                            "notional": order_notional,
                             "estimated_quantity": qty,
                             "side": side.value,
                             "type": "crypto",
-                            "order_id": order.id,
-                            "status": order.status
+                            "order_id": str(order.id),
+                            "status": str(order.status)
                         })
                         logger.info(f"Placed {side.value} order for ${abs(difference):.2f} of {symbol} ({qty:.8f} units)")
             except Exception as e:
@@ -1346,6 +1366,166 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
             status_code=500,
             detail=f"Failed to rebalance portfolio: {str(e)}"
         )
+
+
+# ── Internal endpoints (no credentials in body — reads from env) ──────────────
+# These are called by OpenClaw so it doesn't need to know Alpaca keys.
+
+class InternalRebalanceRequest(BaseModel):
+    allocations: Dict[str, float]          # {ticker: weight}, weights must sum to 1
+    rebalance_threshold: float = 0.05      # skip legs < this fraction off-target
+    paper: bool = False                    # passed through; env TRADING_MODE wins
+
+
+class InternalAnalyzeRequest(BaseModel):
+    tickers: List[str]
+    start_date: str = "2023-01-01"
+    risk_tolerance: str = "medium"         # low | medium | high
+
+
+@app.post("/internal/rebalance")
+async def internal_rebalance(req: InternalRebalanceRequest):
+    """
+    Rebalance using env-stored Alpaca credentials.
+    Called by OpenClaw — no need to pass API keys in body.
+    Respects MAX_DAILY_LOSS_USD and MAX_SINGLE_ORDER_USD circuit breakers.
+    """
+    creds = get_trading_credentials()
+    rebalance_req = RebalanceRequest(
+        allocations=req.allocations,
+        investment_amount=0,       # backend uses live account equity
+        current_positions={},
+        target_positions={},
+        rebalance_threshold=req.rebalance_threshold,
+        api_key=creds["api_key"],
+        secret_key=creds["secret_key"],
+        paper=creds["is_paper"],
+    )
+    return await rebalance_portfolio(rebalance_req)
+
+
+@app.post("/internal/analyze")
+async def internal_analyze(req: InternalAnalyzeRequest):
+    """
+    Run portfolio optimization on a list of tickers.
+    Called by OpenClaw to get allocations before rebalancing.
+    """
+    portfolio = Portfolio(
+        tickers=req.tickers,
+        start_date=req.start_date,
+        risk_tolerance=req.risk_tolerance,
+    )
+    return await analyze_portfolio(portfolio)
+
+
+@app.get("/internal/account")
+async def internal_account():
+    """
+    Return live account summary using env-stored credentials.
+    Called by OpenClaw for quick equity/cash/P&L snapshot.
+    """
+    creds = get_trading_credentials()
+    from alpaca.trading.client import TradingClient as _TC
+    client = _TC(creds["api_key"], creds["secret_key"], paper=creds["is_paper"])
+    data = get_account_data(client)
+    daily_pnl = data["equity"] - data["last_equity"]
+    return {
+        "equity":       data["equity"],
+        "cash":         data["cash"],
+        "buying_power": data["buying_power"],
+        "daily_pnl":    round(daily_pnl, 2),
+        "mode":         "paper" if creds["is_paper"] else "live",
+        "status":       data["status"],
+        "trading_blocked": data["trading_blocked"],
+    }
+
+
+# ── Crypto portfolio endpoints ────────────────────────────────────────────────
+from app.services.crypto_portfolio_service import crypto_portfolio_service
+
+
+class CryptoAnalyzeRequest(BaseModel):
+    symbols: List[str]                          # e.g. ["BTC","ETH","SOL"]
+    risk_tolerance: str = "medium"              # low | medium | high
+    lookback_days: int = 365
+
+
+class CryptoRebalanceRequest(BaseModel):
+    allocations: Optional[Dict[str, float]] = None   # {symbol: weight}; omit to auto-optimize
+    symbols: Optional[List[str]] = None              # used when allocations not provided
+    risk_tolerance: str = "medium"
+    threshold: float = 0.05
+    dry_run: bool = True                             # default safe: plan only, don't execute
+
+
+@app.get("/crypto/balances")
+async def crypto_balances():
+    """Return unified crypto holdings across Binance, Coinbase, and Kraken."""
+    return await asyncio.get_event_loop().run_in_executor(
+        None, crypto_portfolio_service.get_all_balances
+    )
+
+
+@app.post("/crypto/analyze")
+async def crypto_analyze(req: CryptoAnalyzeRequest):
+    """Run Markowitz optimization on crypto symbols, return optimal allocations."""
+    return await asyncio.get_event_loop().run_in_executor(
+        None,
+        crypto_portfolio_service.optimize,
+        req.symbols,
+        req.risk_tolerance,
+        req.lookback_days,
+    )
+
+
+@app.post("/crypto/rebalance")
+async def crypto_rebalance(req: CryptoRebalanceRequest):
+    """
+    Rebalance crypto portfolio.
+    - If allocations not provided, auto-optimizes from symbols first.
+    - dry_run=true (default) returns the plan without placing orders.
+    - dry_run=false executes on Binance (lowest fees), falls back to Kraken/Coinbase.
+    """
+    allocations = req.allocations
+
+    # Auto-optimize if no allocations given
+    if not allocations:
+        symbols = req.symbols or []
+        if not symbols:
+            raise HTTPException(status_code=400, detail="Provide allocations or symbols")
+        opt = await asyncio.get_event_loop().run_in_executor(
+            None,
+            crypto_portfolio_service.optimize,
+            symbols,
+            req.risk_tolerance,
+            365,
+        )
+        if "error" in opt:
+            raise HTTPException(status_code=400, detail=opt["error"])
+        allocations = opt["allocations"]
+
+    # Get current portfolio value for sizing
+    balances = await asyncio.get_event_loop().run_in_executor(
+        None, crypto_portfolio_service.get_all_balances
+    )
+    total_value = balances["total_value"]
+    if total_value < 1.0:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Total crypto value ${total_value:.2f} is too small to rebalance"
+        )
+
+    result = await asyncio.get_event_loop().run_in_executor(
+        None,
+        crypto_portfolio_service.rebalance,
+        allocations,
+        total_value,
+        req.threshold,
+        req.dry_run,
+    )
+    result["allocations"] = allocations
+    result["portfolio_value"] = total_value
+    return result
 
 
 # Import the new services
@@ -2650,8 +2830,13 @@ async def train_ml_models(request: MLTrainingRequest):
             raise HTTPException(status_code=500, detail=f"ML training failed: {result['error']}")
         
         logger.info("ML model training completed successfully")
-        return result
-        
+        # Return only JSON-serializable fields — sklearn model objects are not serializable
+        safe = {
+            k: v for k, v in result.items()
+            if isinstance(v, (str, int, float, bool, list, dict, type(None)))
+        }
+        return safe
+
     except HTTPException as he:
         raise he
     except Exception as e:
@@ -3133,4 +3318,5 @@ async def get_portfolio_management_capabilities():
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000) 
+    import os
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("API_PORT", "8002"))) 
