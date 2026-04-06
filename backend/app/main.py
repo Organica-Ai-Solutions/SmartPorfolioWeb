@@ -1802,7 +1802,7 @@ def _do_rebalance_cycle():
                 len(trades), sum(t[2] for t in trades))
 
     for symbol, side, notional, asset, cur_w, tgt_w in trades:
-        logger.info("[sp-rebalance] %s %s $%.2f (cur=%.1f%% → tgt=%.1f%%)",
+        logger.info("[sp-rebalance] %s %s $%.2f (cur=%.1f%% -> tgt=%.1f%%)",
                     side.upper(), symbol, notional, cur_w * 100, tgt_w * 100)
         result = _arb_directional(symbol, side, notional,
                                   f"rebalance drift {(tgt_w - cur_w)*100:+.1f}%")
