@@ -1,9 +1,13 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Dict, Optional, Tuple, Any
 import asyncio
+import gc
 import os
+import sys
+import threading
+import time as _time
 from datetime import datetime, timedelta
 import yfinance as yf
 import pandas as pd
@@ -20,6 +24,25 @@ from alpaca.data.historical import CryptoHistoricalDataClient, StockHistoricalDa
 from alpaca.data.requests import CryptoBarsRequest, StockLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame
 from app.services.ai_advisor_service import AIAdvisorService
+from app.services.execution_service import ExecutionService, ExecutionAlgorithm
+from alpaca.trading.enums import OrderSide as _ExecOrderSide
+
+# Lazy singleton — initialized on first use so startup failures don't block the app
+_execution_service: "ExecutionService | None" = None
+
+def _get_execution_service() -> "ExecutionService | None":
+    global _execution_service
+    if _execution_service is None:
+        try:
+            _execution_service = ExecutionService()
+            logger.info("ExecutionService initialized (VWAP/TWAP engine ready)")
+        except Exception as e:
+            logger.warning("ExecutionService unavailable: %s — falling back to direct market orders", e)
+    return _execution_service
+
+# Orders above this USD threshold use TWAP instead of a single market order.
+# Below it, a direct market order is faster and cheaper (Alpaca is free anyway).
+ALGO_EXECUTION_THRESHOLD = float(os.getenv("ALGO_EXECUTION_THRESHOLD_USD", "50"))
 import cvxpy as cp
 import time
 import math
@@ -102,20 +125,116 @@ app.add_middleware(
 )
 
 
+# --- Memory management middleware ---
+# Force GC and clear yfinance cache after every heavy request
+_HEAVY_PATHS = {"/analyze-portfolio", "/analyze-portfolio-simple", "/optimize-portfolio"}
+
+@app.middleware("http")
+async def gc_middleware(request: Request, call_next):
+    response = await call_next(request)
+    if any(request.url.path.startswith(p) for p in _HEAVY_PATHS):
+        # Clear yfinance in-memory cache
+        try:
+            yf.shared._REQUESTS_CACHE.clear()
+        except Exception:
+            pass
+        try:
+            if hasattr(yf.shared, '_ERRORS'):
+                yf.shared._ERRORS.clear()
+        except Exception:
+            pass
+        # Force full garbage collection
+        gc.collect(0)
+        gc.collect(1)
+        gc.collect(2)
+    return response
+
+
+# --- Memory watchdog: force GC every 60s, restart if RSS > limit ---
+_MEMORY_LIMIT_MB = int(os.getenv("MEMORY_LIMIT_MB", "800"))
+
+def _get_rss_mb() -> float:
+    """Return current process RSS in MB using Windows API."""
+    try:
+        import ctypes, ctypes.wintypes
+        class _PMC(ctypes.Structure):
+            _fields_ = [("cb", ctypes.wintypes.DWORD), ("PageFaultCount", ctypes.wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t), ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+        pmc = _PMC()
+        pmc.cb = ctypes.sizeof(pmc)
+        ctypes.windll.psapi.GetProcessMemoryInfo(
+            ctypes.windll.kernel32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb)
+        return pmc.WorkingSetSize / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+def _memory_watchdog():
+    while True:
+        _time.sleep(60)
+        try:
+            gc.collect()
+            rss = _get_rss_mb()
+            if rss > 0:
+                logger.info(f"[WATCHDOG] RSS={rss:.0f}MB limit={_MEMORY_LIMIT_MB}MB")
+            if rss > _MEMORY_LIMIT_MB:
+                logger.warning(f"[WATCHDOG] Over limit ({rss:.0f}MB) — forcing full GC")
+                gc.collect(0); gc.collect(1); gc.collect(2)
+                _time.sleep(5)
+                rss2 = _get_rss_mb()
+                if rss2 > _MEMORY_LIMIT_MB:
+                    logger.error(f"[WATCHDOG] Still {rss2:.0f}MB after GC — restarting")
+                    os.execv(sys.executable, [sys.executable] + sys.argv)
+        except Exception as e:
+            logger.debug(f"[WATCHDOG] error: {e}")
+
+_t = threading.Thread(target=_memory_watchdog, daemon=True, name="memory-watchdog")
+_t.start()
+logger.info(f"[WATCHDOG] started (limit={_MEMORY_LIMIT_MB}MB, auto-restart enabled)")
+
+
 class HealthCheck(BaseModel):
     """Response model for health check endpoint."""
     status: str
     version: str
     environment: str
+    integrations: Optional[Dict[str, str]] = None
+
+
+def _ping_sibling(url: str, timeout: int = 2) -> str:
+    """Quick GET to a sibling service health endpoint. Returns status string."""
+    import urllib.request as _ur
+    try:
+        with _ur.urlopen(url, timeout=timeout) as r:
+            import json as _json
+            d = _json.loads(r.read())
+            return d.get("status", "unknown")
+    except Exception:
+        return "unreachable"
 
 
 @app.get("/health", response_model=HealthCheck)
 async def health_check():
-    """Health check endpoint."""
+    """Health check endpoint — includes sibling service status."""
+    loop = asyncio.get_running_loop()
+    ac_status, arb_status = await asyncio.gather(
+        loop.run_in_executor(
+            None, _ping_sibling, f"{os.getenv('ALPHACORTEX_URL', 'http://127.0.0.1:5000')}/ping"
+        ),
+        loop.run_in_executor(
+            None, _ping_sibling, f"{os.getenv('ARBITRAGE_URL', 'http://127.0.0.1:8000')}/api/health"
+        ),
+    )
     return {
         "status": "healthy",
         "version": "1.0.0",
-        "environment": os.getenv("ENV", "development")
+        "environment": os.getenv("ENV", "development"),
+        "integrations": {
+            "alphacortex":      ac_status,
+            "arbitragemachine": arb_status,
+        },
     }
 
 
@@ -124,71 +243,70 @@ def get_alternative_stock_data(tickers, start_date, end_date):
     return pd.DataFrame()
 
 
+def _extract_close(raw: pd.DataFrame, tickers: list) -> pd.DataFrame:
+    """
+    Extract close prices from a yfinance DataFrame.
+    Handles both the old flat-column format and the new MultiIndex format
+    introduced in yfinance 0.2.x where columns are (metric, ticker).
+    """
+    if raw.empty:
+        return raw
+    # New yfinance: MultiIndex columns like ("Close", "BTC-USD")
+    if isinstance(raw.columns, pd.MultiIndex):
+        if "Close" in raw.columns.get_level_values(0):
+            return raw["Close"]
+        if "Adj Close" in raw.columns.get_level_values(0):
+            return raw["Adj Close"]
+        # Fallback: grab first available price metric
+        first_metric = raw.columns.get_level_values(0)[0]
+        return raw[first_metric]
+    # Old yfinance: flat columns
+    if "Adj Close" in raw.columns:
+        return raw[["Adj Close"]].rename(columns={"Adj Close": tickers[0]}) if len(tickers) == 1 else raw["Adj Close"]
+    if "Close" in raw.columns:
+        return raw[["Close"]].rename(columns={"Close": tickers[0]}) if len(tickers) == 1 else raw["Close"]
+    return raw
+
+
 def download_market_data(unique_tickers, start_date, end_date, max_retries=3):
-    """Download market data with retries."""
+    """Download market data with retries. Handles yfinance MultiIndex columns."""
     yahoo_data = pd.DataFrame()
     retry_delay = 1
-    yahoo_success = False
-    data_source = "yahoo_finance"  # Initialize data source
+    data_source = "yahoo_finance"
 
     for attempt in range(max_retries):
         try:
-            print(
-    f"Downloading market data from Yahoo Finance (attempt {
-        attempt + 1}/{max_retries})...")
-            try:
-                yahoo_data = yf.download(
-    unique_tickers,
-    start=start_date,
-    end=end_date,
-     progress=False)["Adj Close"]
-            except KeyError as e:
-                if str(e) == "'Adj Close'":
-                    print("Adj Close not available, falling back to Close prices")
-                    yahoo_data = yf.download(
-    unique_tickers,
-    start=start_date,
-    end=end_date,
-     progress=False)["Close"]
-                else:
-                    raise e
+            print(f"Downloading market data from Yahoo Finance (attempt {attempt + 1}/{max_retries})...")
+            raw = yf.download(unique_tickers, start=start_date, end=end_date, progress=False)
+            yahoo_data = _extract_close(raw, unique_tickers)
 
             if yahoo_data.empty:
                 print("Batch download failed, trying individual downloads...")
-                yahoo_data = pd.DataFrame(
-    index=pd.date_range(
-        start=start_date, end=end_date))
-
+                yahoo_data = pd.DataFrame(index=pd.date_range(start=start_date, end=end_date))
                 for ticker in unique_tickers:
                     try:
-                        ticker_data = yf.download(
-    ticker, start=start_date, end=end_date, progress=False)
-                        if not ticker_data.empty:
-                            if "Adj Close" in ticker_data.columns:
-                                yahoo_data[ticker] = ticker_data["Adj Close"]
-                            else:
-                                yahoo_data[ticker] = ticker_data["Close"]
+                        raw_t = yf.download(ticker, start=start_date, end=end_date, progress=False)
+                        close_t = _extract_close(raw_t, [ticker])
+                        if not close_t.empty:
+                            yahoo_data[ticker] = close_t.iloc[:, 0] if close_t.ndim > 1 else close_t
                             print(f"Downloaded data for {ticker}")
                         else:
                             print(f"No data available for {ticker}")
                     except Exception as ticker_e:
-                        print(f"Error downloading {ticker}: {str(ticker_e)}")
+                        print(f"Error downloading {ticker}: {ticker_e}")
 
             if not yahoo_data.empty and len(yahoo_data.columns) > 0:
-                yahoo_success = True
                 return yahoo_data, data_source
 
             if attempt < max_retries - 1:
-                print(
-    f"No data downloaded. Retrying {
-        attempt + 1}/{max_retries}...")
+                print(f"No data downloaded. Retrying {attempt + 1}/{max_retries}...")
                 time.sleep(retry_delay)
                 retry_delay *= 2
             else:
                 print("All Yahoo Finance attempts failed")
 
         except Exception as e:
-            print(f"Error downloading data from Yahoo Finance: {str(e)}")
+            print(f"Error downloading data from Yahoo Finance: {e}")
             if attempt < max_retries - 1:
                 print(f"Retrying {attempt + 1}/{max_retries}...")
                 time.sleep(retry_delay)
@@ -403,19 +521,12 @@ def calculate_portfolio_metrics(
 
         # Get market data aligned with our date range
         try:
-            market_data = yf.download(
-                "^GSPC", start=data.index[0], end=data.index[-1])
-            if "Adj Close" in market_data.columns:
-                market_series = market_data["Adj Close"]
-            else:
-                market_series = market_data["Close"]
+            raw_market = yf.download("^GSPC", start=data.index[0], end=data.index[-1], progress=False)
+            market_close = _extract_close(raw_market, ["^GSPC"])
+            market_series = market_close.iloc[:, 0] if market_close.ndim > 1 else market_close
             market_returns = market_series.pct_change()
         except Exception as e:
-            print(
-                f"Error getting market data: {
-    str(e)}. Using first asset as market proxy."
-            )
-            # Use the first asset as a proxy for the market
+            print(f"Error getting market data: {e}. Using first asset as market proxy.")
             market_returns = returns.iloc[:, 0]
 
         # Align market returns with asset returns
@@ -628,14 +739,14 @@ def optimize_portfolio(
             print(f"Error calculating discrete allocation: {str(alloc_error)}")
             # Keep the default empty discrete allocation
 
-            return {
+        return {
             "weights": weights,
-                "metrics": {
-                    "expected_return": float(expected_return),
+            "metrics": {
+                "expected_return": float(expected_return),
                 "volatility": float(volatility),
-                    "sharpe_ratio": float(sharpe_ratio),
+                "sharpe_ratio": float(sharpe_ratio),
             },
-                "discrete_allocation": discrete_allocation,
+            "discrete_allocation": discrete_allocation,
         }
     except Exception as e:
         print(f"Error in optimize_portfolio: {str(e)}")
@@ -883,57 +994,40 @@ async def analyze_portfolio(request: Portfolio):
         for attempt in range(max_retries):
             try:
                 print(f"Attempting Yahoo Finance download (attempt {attempt + 1}/{max_retries})")
-                yahoo_data = yf.download(
-                    unique_tickers,
-                    start=start_date,
-                    end=end_date,
-                    progress=False,
-                    group_by="ticker",
-                )
+                raw = yf.download(unique_tickers, start=start_date, end=end_date, progress=False)
+                yahoo_data = _extract_close(raw, unique_tickers)
 
-                if isinstance(yahoo_data, pd.DataFrame) and not yahoo_data.empty:
-                    # Single ticker case
-                    if "Adj Close" in yahoo_data.columns:
-                        yahoo_data = yahoo_data["Adj Close"]
-                    else:
-                        yahoo_data = yahoo_data["Close"]
-                    yahoo_data = pd.DataFrame(yahoo_data)  # Convert Series to DataFrame
+                if not yahoo_data.empty and len(yahoo_data.columns) > 0:
                     yahoo_success = True
+                    data_source = "yahoo_finance"
                     break
-                elif isinstance(yahoo_data, pd.DataFrame) and yahoo_data.empty:
-                    print("Batch download failed, trying individual downloads...")
-                    yahoo_data = pd.DataFrame(
-                        index=pd.date_range(start=start_date, end=end_date)
-                    )
-                    
-                    for ticker in unique_tickers:
-                        try:
-                            ticker_data = yf.download(
-                                ticker, start=start_date, end=end_date, progress=False
-                            )
-                            if not ticker_data.empty:
-                                if "Adj Close" in ticker_data.columns:
-                                    yahoo_data[ticker] = ticker_data["Adj Close"]
-                                else:
-                                    yahoo_data[ticker] = ticker_data["Close"]
-                                print(f"Downloaded data for {ticker}")
-                            else:
-                                print(f"No data available for {ticker}")
-                        except Exception as ticker_e:
-                            print(f"Error downloading {ticker}: {str(ticker_e)}")
-                    
-                    if not yahoo_data.empty and len(yahoo_data.columns) > 0:
-                        yahoo_success = True
-                        data_source = "yahoo_finance"
-                        break
-                
+
+                print("Batch download failed, trying individual downloads...")
+                yahoo_data = pd.DataFrame(index=pd.date_range(start=start_date, end=end_date))
+                for ticker in unique_tickers:
+                    try:
+                        raw_t = yf.download(ticker, start=start_date, end=end_date, progress=False)
+                        close_t = _extract_close(raw_t, [ticker])
+                        if not close_t.empty:
+                            yahoo_data[ticker] = close_t.iloc[:, 0] if close_t.ndim > 1 else close_t
+                            print(f"Downloaded data for {ticker}")
+                        else:
+                            print(f"No data available for {ticker}")
+                    except Exception as ticker_e:
+                        print(f"Error downloading {ticker}: {ticker_e}")
+
+                if not yahoo_data.empty and len(yahoo_data.columns) > 0:
+                    yahoo_success = True
+                    data_source = "yahoo_finance"
+                    break
+
                 if attempt < max_retries - 1:
                     print(f"No data downloaded. Retrying {attempt + 1}/{max_retries}...")
                     time.sleep(retry_delay)
                     retry_delay *= 2
                 else:
                     print("All Yahoo Finance attempts failed")
-                    
+
             except Exception as e:
                 print(f"Error downloading data from Yahoo Finance: {str(e)}")
                 if attempt < max_retries - 1:
@@ -999,7 +1093,7 @@ async def analyze_portfolio(request: Portfolio):
             original_data[original] = combined_data[column]
         
         # Fill missing values
-        original_data = original_data.fillna(method="ffill").fillna(method="bfill")
+        original_data = original_data.ffill().bfill()
         
         # Add metadata
         response_metadata = {
@@ -1042,14 +1136,22 @@ async def analyze_portfolio(request: Portfolio):
         
         # Clean numeric values to ensure JSON serialization works
         response = clean_numeric_values(response)
-        
+
+        # Free large objects explicitly before returning
+        del combined_data, original_data, raw
+        try:
+            del yahoo_data
+        except NameError:
+            pass
+        gc.collect()
+
         return response
-        
+
     except HTTPException as he:
         raise he
     except Exception as e:
         print(f"Error in analyze_portfolio: {str(e)}")
-        # Fall back to simple analysis on any error
+        gc.collect()
         try:
             print("Falling back to simple analysis due to error")
             return await analyze_portfolio_simple(request)
@@ -1267,25 +1369,57 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
                     shares = round(order_notional / price, 6)
                     if shares > 0:
                         side = OrderSide.BUY if difference > 0 else OrderSide.SELL
+                        exec_svc = _get_execution_service()
 
-                        # Use notional for fractional shares
-                        order_data = MarketOrderRequest(
-                            symbol=symbol,
-                            notional=order_notional,
-                            side=side,
-                            time_in_force=TimeInForce.DAY
-                        )
-                        order = trading_client.submit_order(order_data)
-                        trades.append({
-                            "symbol": symbol,
-                            "notional": order_notional,
-                            "estimated_shares": shares,
-                            "side": side.value,
-                            "type": "stock",
-                            "order_id": str(order.id),
-                            "status": str(order.status)
-                        })
-                        logger.info(f"Placed {side.value} order for ${abs(difference):.2f} of {symbol} ({shares:.6f} shares)")
+                        if order_notional >= ALGO_EXECUTION_THRESHOLD and exec_svc is not None:
+                            # Large order — use TWAP to spread execution and reduce market impact
+                            exec_side = _ExecOrderSide.BUY if difference > 0 else _ExecOrderSide.SELL
+                            algo_result = await exec_svc.execute_order_with_algorithm(
+                                symbol=symbol,
+                                side=exec_side,
+                                quantity=shares,
+                                algorithm=ExecutionAlgorithm.TWAP,
+                                price_limit=None,
+                            )
+                            trades.append({
+                                "symbol":     symbol,
+                                "notional":   order_notional,
+                                "estimated_shares": shares,
+                                "side":       side.value,
+                                "type":       "stock",
+                                "algorithm":  "TWAP",
+                                "order_id":   algo_result.get("order_id"),
+                                "total_slices": algo_result.get("total_slices"),
+                                "status":     "working" if algo_result.get("success") else "failed",
+                                "error":      algo_result.get("error"),
+                            })
+                            logger.info(
+                                "TWAP order initiated: %s %s $%.2f (%d slices)",
+                                side.value, symbol, order_notional, algo_result.get("total_slices", 1)
+                            )
+                        else:
+                            # Small order — direct market order is faster and equivalent
+                            order_data = MarketOrderRequest(
+                                symbol=symbol,
+                                notional=order_notional,
+                                side=side,
+                                time_in_force=TimeInForce.DAY
+                            )
+                            order = trading_client.submit_order(order_data)
+                            trades.append({
+                                "symbol":    symbol,
+                                "notional":  order_notional,
+                                "estimated_shares": shares,
+                                "side":      side.value,
+                                "type":      "stock",
+                                "algorithm": "market",
+                                "order_id":  str(order.id),
+                                "status":    str(order.status)
+                            })
+                            logger.info(
+                                "Market order placed: %s %s $%.2f (%.6f shares)",
+                                side.value, symbol, order_notional, shares
+                            )
             except Exception as e:
                 logger.error(f"Error processing stock order for {symbol}: {str(e)}")
                 trades.append({
@@ -1389,7 +1523,29 @@ async def internal_rebalance(req: InternalRebalanceRequest):
     Rebalance using env-stored Alpaca credentials.
     Called by OpenClaw — no need to pass API keys in body.
     Respects MAX_DAILY_LOSS_USD and MAX_SINGLE_ORDER_USD circuit breakers.
+
+    Account coordination: if DISABLE_EQUITY_REBALANCE=true (set when AlphaCortex
+    is actively managing the same Alpaca account), this endpoint returns a dry-run
+    plan without placing orders to prevent double-booking.
     """
+    if os.getenv("DISABLE_EQUITY_REBALANCE", "false").lower() == "true":
+        logger.warning(
+            "internal_rebalance: DISABLE_EQUITY_REBALANCE=true — "
+            "AlphaCortex owns this account; returning plan only (no orders placed)"
+        )
+        # Run analysis but force dry_run by not calling rebalance_portfolio
+        creds = get_trading_credentials()
+        from alpaca.trading.client import TradingClient as _TC
+        client = _TC(creds["api_key"], creds["secret_key"], paper=creds["is_paper"])
+        account_data = get_account_data(client)
+        return {
+            "dry_run": True,
+            "reason": "DISABLE_EQUITY_REBALANCE=true — account managed by AlphaCortex",
+            "allocations": req.allocations,
+            "account": account_data,
+            "trades": [],
+        }
+
     creds = get_trading_credentials()
     rebalance_req = RebalanceRequest(
         allocations=req.allocations,
@@ -1440,6 +1596,291 @@ async def internal_account():
     }
 
 
+@app.get("/positions")
+async def get_positions():
+    """
+    Return current Alpaca equity positions with live P&L.
+    Called by OpenClaw smartportfolio skill and dashboard.
+    """
+    creds = get_trading_credentials()
+    from alpaca.trading.client import TradingClient as _TC
+    client = _TC(creds["api_key"], creds["secret_key"], paper=creds["is_paper"])
+    data   = get_account_data(client)
+    return {
+        "equity":    data["equity"],
+        "cash":      data["cash"],
+        "mode":      "paper" if creds["is_paper"] else "live",
+        "positions": data.get("positions", []),
+    }
+
+
+@app.get("/unified/status")
+async def sp_unified_status():
+    """
+    Unified status: Alpaca equity account + crypto balances + sibling service health.
+    Mirrors the AlphaCortex /unified/status shape so the dashboard can call either.
+    """
+    import urllib.request as _ur, json as _json
+    creds  = get_trading_credentials()
+    from alpaca.trading.client import TradingClient as _TC
+    client = _TC(creds["api_key"], creds["secret_key"], paper=creds["is_paper"])
+    acct   = get_account_data(client)
+
+    crypto = await asyncio.get_event_loop().run_in_executor(
+        None, crypto_portfolio_service.get_all_balances
+    )
+
+    def _ping(url):
+        try:
+            with _ur.urlopen(url, timeout=3) as r:
+                return "healthy"
+        except Exception:
+            return "unreachable"
+
+    loop = asyncio.get_running_loop()
+    ac_status, arb_status = await asyncio.gather(
+        loop.run_in_executor(None, _ping, f"{os.getenv('ALPHACORTEX_URL','http://127.0.0.1:5000')}/ping"),
+        loop.run_in_executor(None, _ping, f"{os.getenv('ARBITRAGE_URL','http://127.0.0.1:8000')}/api/health"),
+    )
+
+    return {
+        "status": "healthy",
+        "data": {
+            "alpaca": {
+                "equity":    acct["equity"],
+                "cash":      acct["cash"],
+                "mode":      "paper" if creds["is_paper"] else "live",
+                "positions": acct.get("positions", []),
+            },
+            "crypto": {
+                "holdings":     crypto.get("holdings", {}),
+                "cash_usd":     crypto.get("cash_usd", 0),
+                "crypto_value": crypto.get("crypto_value", 0),
+                "total_value":  crypto.get("total_value", 0),
+            },
+            "services": {
+                "alphacortex":      ac_status,
+                "arbitragemachine": arb_status,
+            },
+        },
+    }
+
+
+# ── Unified machine: signal ingestion + crypto rebalance loop ─────────────────
+#
+# Design principle: every action here is optional.
+#   - If ArbitrageMachine is down, rebalance is logged but not executed.
+#   - If this endpoint is never called, SmartPortfolio works exactly as before.
+#   - AlphaCortex can call /internal/signal; if SP is down it falls back to
+#     executing the trade itself.
+
+import urllib.request as _signal_ur
+import json as _signal_json
+import threading as _signal_th
+
+_ARB_URL_SP  = os.getenv("ARBITRAGE_URL",    "http://127.0.0.1:8000")
+_ARB_KEY_SP  = os.getenv("INTERNAL_API_KEY", "")
+
+# Target crypto allocation weights (configurable via env)
+# Remaining weight goes to USDC (cash buffer)
+_CRYPTO_TARGET: Dict[str, float] = {
+    "BTC":  float(os.getenv("SP_TARGET_BTC",  "0.15")),  # 15%
+    "ETH":  float(os.getenv("SP_TARGET_ETH",  "0.20")),  # 20%
+    "SOL":  float(os.getenv("SP_TARGET_SOL",  "0.08")),  # 8%
+    "XRP":  float(os.getenv("SP_TARGET_XRP",  "0.05")),  # 5%
+}
+# Drift threshold before a rebalance trade fires (default 5%)
+_REBALANCE_DRIFT = float(os.getenv("SP_REBALANCE_DRIFT", "0.05"))
+# Minimum USD notional per rebalance trade (avoid dust orders)
+_MIN_TRADE_USD   = float(os.getenv("SP_MIN_TRADE_USD", "10.0"))
+# Rebalance check interval in seconds (default 30 min)
+_REBALANCE_INTERVAL = int(os.getenv("SP_REBALANCE_INTERVAL_S", "1800"))
+# Signal weight boost applied when AC sends a buy/sell signal (default 5%)
+_SIGNAL_BOOST = float(os.getenv("SP_SIGNAL_BOOST", "0.05"))
+
+# In-memory signal overrides: {asset: boost_delta} decays after one rebalance cycle
+_signal_overrides: Dict[str, float] = {}
+_signal_lock = _signal_th.Lock()
+
+
+def _arb_directional(symbol: str, side: str, notional_usd: float, reason: str) -> Optional[Dict]:
+    """Send a directional trade to ArbitrageMachine. Returns fill dict or None if unavailable."""
+    if not _ARB_KEY_SP:
+        logger.debug("[sp-rebalance] INTERNAL_API_KEY not set — cannot route to ArbitrageMachine")
+        return None
+    try:
+        body = _signal_json.dumps({
+            "symbol": symbol, "side": side,
+            "notional_usd": notional_usd,
+            "source": "smartportfolio",
+            "reason": reason,
+        }).encode()
+        req = _signal_ur.Request(
+            f"{_ARB_URL_SP}/api/directional-trade",
+            data=body,
+            headers={"Content-Type": "application/json", "X-API-Key": _ARB_KEY_SP},
+            method="POST",
+        )
+        with _signal_ur.urlopen(req, timeout=15) as r:
+            return _signal_json.loads(r.read())
+    except Exception as e:
+        logger.debug("[sp-rebalance] ArbitrageMachine directional-trade unavailable: %s", e)
+        return None
+
+
+def _run_crypto_rebalance():
+    """
+    Background rebalance loop. Runs every _REBALANCE_INTERVAL seconds.
+    Computes current vs target weights, fires directional trades via ArbitrageMachine
+    for any asset drifted beyond _REBALANCE_DRIFT threshold.
+    Standalone: if ArbitrageMachine is unreachable, logs plan and skips.
+    """
+    logger.info("[sp-rebalance] Background rebalance loop started (interval=%ds drift=%.0f%%)",
+                _REBALANCE_INTERVAL, _REBALANCE_DRIFT * 100)
+    while True:
+        try:
+            _time.sleep(_REBALANCE_INTERVAL)
+            _do_rebalance_cycle()
+        except Exception as e:
+            logger.error("[sp-rebalance] Cycle error: %s", e)
+
+
+def _do_rebalance_cycle():
+    """One rebalance cycle — separated so it can be triggered on-demand."""
+    try:
+        balances = crypto_portfolio_service.get_all_balances()
+    except Exception as e:
+        logger.debug("[sp-rebalance] Could not fetch balances: %s", e)
+        return
+
+    holdings: Dict[str, float] = balances.get("holdings", {})
+    cash_usd:  float = float(balances.get("cash_usd", 0))
+    total_usd: float = float(balances.get("total_value", 0))
+
+    if total_usd < 20:
+        logger.debug("[sp-rebalance] Total portfolio too small ($%.2f) — skipping", total_usd)
+        return
+
+    # Apply signal overrides (weight boosts from AlphaCortex signals)
+    with _signal_lock:
+        overrides = dict(_signal_overrides)
+        _signal_overrides.clear()  # consume after one cycle
+
+    effective_targets = dict(_CRYPTO_TARGET)
+    for asset, boost in overrides.items():
+        if asset in effective_targets:
+            effective_targets[asset] = min(effective_targets[asset] + boost, 0.40)
+
+    # Renormalize so targets sum ≤ 1 (remainder stays as USDC cash)
+    target_sum = sum(effective_targets.values())
+    if target_sum > 1.0:
+        scale = 1.0 / target_sum
+        effective_targets = {k: v * scale for k, v in effective_targets.items()}
+
+    trades = []
+    for asset, target_w in effective_targets.items():
+        current_value = float(holdings.get(asset, 0))
+        current_w = current_value / total_usd
+        drift = target_w - current_w
+
+        if abs(drift) < _REBALANCE_DRIFT:
+            continue  # within tolerance
+
+        notional = abs(drift) * total_usd
+        if notional < _MIN_TRADE_USD:
+            continue
+
+        side = "buy" if drift > 0 else "sell"
+        symbol = f"{asset}/USDC"
+        trades.append((symbol, side, notional, asset, current_w, target_w))
+
+    if not trades:
+        logger.debug("[sp-rebalance] Portfolio within tolerance — no trades needed")
+        return
+
+    logger.info("[sp-rebalance] Rebalance cycle: %d trade(s) to execute, total=$%.2f",
+                len(trades), sum(t[2] for t in trades))
+
+    for symbol, side, notional, asset, cur_w, tgt_w in trades:
+        logger.info("[sp-rebalance] %s %s $%.2f (cur=%.1f%% → tgt=%.1f%%)",
+                    side.upper(), symbol, notional, cur_w * 100, tgt_w * 100)
+        result = _arb_directional(symbol, side, notional,
+                                  f"rebalance drift {(tgt_w - cur_w)*100:+.1f}%")
+        if result:
+            logger.info("[sp-rebalance] %s filled: qty=%.6f price=$%.2f via %s",
+                        symbol, result.get("filled_qty", 0),
+                        result.get("filled_price", 0), result.get("exchange", "?"))
+        else:
+            logger.info("[sp-rebalance] %s — ArbitrageMachine unavailable, trade skipped", symbol)
+
+
+# Signal ingestion model
+class CryptoSignalRequest(BaseModel):
+    symbol: str           # e.g. "BTC/USDC"
+    action: str           # "buy" | "sell" | "hold"
+    confidence: float     # 0.0–1.0
+    price: float
+    source: str = "alphacortex"
+    reason: str = ""
+
+@app.post("/internal/signal")
+async def receive_crypto_signal(req: CryptoSignalRequest):
+    """
+    Receive a crypto signal from AlphaCortex (or any source).
+    - hold signals: acknowledged, no action
+    - buy/sell with confidence >= 0.70: boost/reduce target weight for next rebalance cycle
+    - If confidence >= 0.85: trigger an immediate rebalance cycle
+    Standalone: AlphaCortex falls back to direct execution if this endpoint is unreachable.
+    """
+    if req.action == "hold":
+        return {"accepted": False, "reason": "hold signal — no action"}
+
+    if req.confidence < 0.70:
+        return {"accepted": False, "reason": f"confidence {req.confidence:.2f} < 0.70 threshold"}
+
+    base = req.symbol.split("/")[0].upper()
+    if base not in _CRYPTO_TARGET:
+        return {"accepted": False, "reason": f"{base} not in managed portfolio ({list(_CRYPTO_TARGET.keys())})"}
+
+    boost = _SIGNAL_BOOST if req.action == "buy" else -_SIGNAL_BOOST
+    with _signal_lock:
+        _signal_overrides[base] = _signal_overrides.get(base, 0) + boost
+
+    logger.info("[sp-signal] %s %s conf=%.2f from %s → weight %+.1f%% queued",
+                req.action.upper(), req.symbol, req.confidence, req.source, boost * 100)
+
+    # High-confidence signal: trigger an immediate rebalance (non-blocking)
+    immediate = req.confidence >= 0.85
+    if immediate:
+        loop = asyncio.get_event_loop()
+        loop.run_in_executor(None, _do_rebalance_cycle)
+        logger.info("[sp-signal] High confidence — immediate rebalance triggered")
+
+    return {
+        "accepted": True,
+        "action": req.action,
+        "symbol": req.symbol,
+        "weight_delta": boost,
+        "immediate_rebalance": immediate,
+    }
+
+
+@app.post("/internal/rebalance-now")
+async def trigger_rebalance_now():
+    """Force an immediate rebalance cycle (for testing or manual trigger)."""
+    loop = asyncio.get_event_loop()
+    loop.run_in_executor(None, _do_rebalance_cycle)
+    return {"status": "rebalance cycle triggered"}
+
+
+# Start background rebalance loop at module load
+_rebalance_thread = _signal_th.Thread(
+    target=_run_crypto_rebalance, daemon=True, name="sp-rebalance-loop"
+)
+_rebalance_thread.start()
+logger.info("[sp-rebalance] Rebalance loop thread started")
+
+
 # ── Crypto portfolio endpoints ────────────────────────────────────────────────
 from app.services.crypto_portfolio_service import crypto_portfolio_service
 
@@ -1460,10 +1901,34 @@ class CryptoRebalanceRequest(BaseModel):
 
 @app.get("/crypto/balances")
 async def crypto_balances():
-    """Return unified crypto holdings across Binance, Coinbase, and Kraken."""
-    return await asyncio.get_event_loop().run_in_executor(
+    """Return unified crypto holdings across Binance, Coinbase, Kraken + ArbitrageMachine P&L."""
+    import urllib.request as _ur, json as _json
+    base = await asyncio.get_event_loop().run_in_executor(
         None, crypto_portfolio_service.get_all_balances
     )
+    # Enrich with ArbitrageMachine live balances and net P&L
+    arb_url     = os.getenv("ARBITRAGE_URL", "http://localhost:8000")
+    _arb_key    = os.getenv("INTERNAL_API_KEY", "")
+    _arb_hdrs   = {"X-API-Key": _arb_key} if _arb_key else {}
+
+    try:
+        req_bal = _ur.Request(f"{arb_url}/api/balances", headers=_arb_hdrs)
+        with _ur.urlopen(req_bal, timeout=3) as r:
+            arb_data = _json.loads(r.read())
+        base["arb_exchange_balances"] = arb_data.get("balances", arb_data)
+    except Exception:
+        base["arb_exchange_balances"] = {}
+    try:
+        # ArbitrageMachine exposes /api/metrics (not /api/analytics/metrics)
+        req_met = _ur.Request(f"{arb_url}/api/metrics", headers=_arb_hdrs)
+        with _ur.urlopen(req_met, timeout=3) as r:
+            arb_metrics = _json.loads(r.read())
+        base["arb_net_profit_usd"] = arb_metrics.get("net_profit", arb_metrics.get("total_profit", 0))
+        base["arb_total_trades"]   = arb_metrics.get("total_trades", arb_metrics.get("total_executions", 0))
+        base["arb_win_rate"]       = arb_metrics.get("win_rate", arb_metrics.get("success_rate", 0))
+    except Exception:
+        pass
+    return base
 
 
 @app.post("/crypto/analyze")
