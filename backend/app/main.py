@@ -1846,7 +1846,7 @@ async def receive_crypto_signal(req: CryptoSignalRequest):
     with _signal_lock:
         _signal_overrides[base] = _signal_overrides.get(base, 0) + boost
 
-    logger.info("[sp-signal] %s %s conf=%.2f from %s → weight %+.1f%% queued",
+    logger.info("[sp-signal] %s %s conf=%.2f from %s -> weight %+.1f%% queued",
                 req.action.upper(), req.symbol, req.confidence, req.source, boost * 100)
 
     # High-confidence signal: trigger an immediate rebalance (non-blocking)
