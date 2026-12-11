@@ -7,7 +7,7 @@ import httpx
 import numpy as np
 from cryptography.fernet import Fernet
 import logging
-import anthropic
+from openai import OpenAI
 
 logger = logging.getLogger(__name__)
 
@@ -16,14 +16,12 @@ class AIAdvisorService:
         # Generate encryption key for data anonymization
         self.encryption_key = Fernet.generate_key()
         self.cipher_suite = Fernet(self.encryption_key)
-        # Claude (Anthropic) replaces DeepSeek
-        self.claude = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-        # Respect paper/live model env vars consistent with AlphaCortex
-        _paper = os.getenv("PAPER_TRADING", "true").lower() == "true"
-        self.model = os.getenv(
-            "CLAUDE_MODEL_PAPER" if _paper else "CLAUDE_MODEL_PRODUCTION",
-            os.getenv("CLAUDE_MODEL", "claude-haiku-4-5-20251001"),
+        # DeepSeek (OpenAI-compatible)
+        self.claude = OpenAI(
+            api_key=os.getenv("DEEPSEEK_API_KEY"),
+            base_url="https://api.deepseek.com",
         )
+        self.model = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
         
     def _anonymize_data(self, data: Dict) -> Dict:
         """Anonymize sensitive portfolio data."""
@@ -88,13 +86,13 @@ class AIAdvisorService:
                 '{"recommendations": ["...", "..."], "risk_analysis": {"summary": "...", "key_risks": ["..."]}, '
                 '"market_insights": {"outlook": "...", "opportunities": ["..."], "risks": ["..."]}}'
             )
-            response = self.claude.messages.create(
+            response = self.claude.chat.completions.create(
                 model=self.model,
                 max_tokens=1024,
                 temperature=0.2,
                 messages=[{"role": "user", "content": prompt}],
             )
-            text = response.content[0].text.strip()
+            text = response.choices[0].message.content.strip()
             import re
             match = re.search(r'\{.*\}', text, re.DOTALL)
             ai_advice = json.loads(match.group(0)) if match else {}
@@ -120,13 +118,13 @@ class AIAdvisorService:
                 '{"regime": "bull_market|bear_market|high_volatility|normal|risk_off", '
                 '"confidence": 0.0-1.0, "indicators": {"trend": "...", "volatility": "...", "momentum": "..."}}'
             )
-            response = self.claude.messages.create(
+            response = self.claude.chat.completions.create(
                 model=self.model,
                 max_tokens=512,
                 temperature=0.1,
                 messages=[{"role": "user", "content": prompt}],
             )
-            text = response.content[0].text.strip()
+            text = response.choices[0].message.content.strip()
             import re
             match = re.search(r'\{.*\}', text, re.DOTALL)
             prediction = json.loads(match.group(0)) if match else {}

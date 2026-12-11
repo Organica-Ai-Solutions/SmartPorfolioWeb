@@ -205,6 +205,11 @@ class CryptoPortfolioService:
             _socket.getaddrinfo = lambda h, p, f=0, t=0, pr=0, fl=0: _orig(h, p, _socket.AF_INET, t, pr, fl)
         try:
             bal = exchange.fetch_balance()
+        except Exception as e:
+            # e.g. Kraken "EAPI:Invalid nonce" when ARB uses the same API key
+            # concurrently. Previously this escaped and 500'd /crypto/balances.
+            logger.warning("[CryptoPF] %s balance fetch failed: %s", name, e)
+            return {}
         finally:
             _socket.getaddrinfo = _orig
         try:
@@ -222,11 +227,111 @@ class CryptoPortfolioService:
             logger.warning("[CryptoPF] %s balance fetch failed: %s", name, e)
             return {}
 
+    def _get_balances_from_arb(self) -> Optional[Dict]:
+        """
+        Proxy balance fetch through ArbitrageMachine's /api/balances endpoint.
+
+        ARB is the single owner of all exchange connections (Coinbase, Binance,
+        Kraken). SP connecting directly to the same exchanges with the same API
+        keys causes InvalidNonce errors (parallel requests, colliding nonces).
+
+        Returns None if ARB is unreachable — caller falls back to direct fetch.
+        """
+        import urllib.request as _ur
+        import json as _j
+        arb_url = os.getenv("ARBITRAGE_URL", "http://127.0.0.1:8000")
+        api_key = os.getenv("INTERNAL_API_KEY", "")
+        if not api_key:
+            return None
+        try:
+            req = _ur.Request(
+                f"{arb_url}/api/balances",
+                headers={"X-API-Key": api_key},
+                method="GET",
+            )
+            with _ur.urlopen(req, timeout=5) as r:
+                data = _j.loads(r.read())
+
+            # ARB returns: {"balances": {"coinbaseadvanced": {"BTC":0.006,...}, ...}}
+            raw = data.get("balances", {})
+            binance_raw  = raw.get("binanceus", {})
+            coinbase_raw = raw.get("coinbaseadvanced", raw.get("coinbase", {}))
+            kraken_raw   = raw.get("kraken", {})
+
+            # Convert qty→USD using our price cache
+            def _to_usd(ex_bal: dict) -> dict:
+                result = {}
+                for sym, qty in ex_bal.items():
+                    qty = float(qty or 0)
+                    if qty <= 0 or sym in STABLES:
+                        continue
+                    price = self.get_price(sym)
+                    usd = qty * price
+                    if usd >= MIN_POSITION_USD:
+                        result[sym] = usd
+                return result
+
+            binance_bal  = _to_usd(binance_raw)
+            coinbase_bal = _to_usd(coinbase_raw)
+            kraken_bal   = _to_usd(kraken_raw)
+
+            # Cash (stablecoins) across all exchanges
+            cash_usd = 0.0
+            for ex_raw in [binance_raw, coinbase_raw, kraken_raw]:
+                for sym in STABLES:
+                    cash_usd += float(ex_raw.get(sym, 0) or 0)
+            # Kraken USD balance
+            cash_usd += float(kraken_raw.get("USD", 0) or 0)
+            cash_usd += float(coinbase_raw.get("USD", 0) or 0)
+
+            aggregated: Dict[str, float] = {}
+            for bal in [binance_bal, coinbase_bal, kraken_bal]:
+                for sym, usd in bal.items():
+                    aggregated[sym] = aggregated.get(sym, 0.0) + usd
+
+            total_crypto = sum(aggregated.values())
+            total_value  = total_crypto + cash_usd
+
+            logger.debug("[CryptoPF] Balances sourced from ArbitrageMachine (avoids nonce conflict)")
+            return {
+                "exchanges": {
+                    "binance":  binance_bal,
+                    "coinbase": coinbase_bal,
+                    "kraken":   kraken_bal,
+                },
+                "holdings":      aggregated,
+                "cash_usd":      round(cash_usd, 2),
+                "crypto_value":  round(total_crypto, 2),
+                "total_value":   round(total_value, 2),
+                "connected":     {
+                    "binance":  bool(binance_raw),
+                    "coinbase": bool(coinbase_raw),
+                    "kraken":   bool(kraken_raw),
+                },
+                "source": "arbitragemachine",
+            }
+        except Exception as e:
+            logger.debug("[CryptoPF] ARB balance proxy failed (%s) — falling back to direct", e)
+            return None
+
     def get_all_balances(self) -> Dict:
         """
         Fetch balances from all connected exchanges.
-        Returns unified view: per-exchange and aggregated.
+
+        PRIMARY: Proxies through ArbitrageMachine /api/balances (single API key owner).
+        This prevents Kraken/Binance InvalidNonce errors caused by parallel requests
+        from SP and ARB using the same key simultaneously.
+
+        FALLBACK: Direct ccxt/Coinbase SDK calls (used only if ARB is unreachable).
         """
+        # ── Try ARB proxy first ───────────────────────────────────────────────
+        arb_result = self._get_balances_from_arb()
+        if arb_result is not None:
+            return arb_result
+
+        # ── Fallback: direct exchange connections ─────────────────────────────
+        logger.warning("[CryptoPF] ARB unavailable — falling back to direct exchange connections "
+                       "(risk: Kraken nonce conflicts if ARB is also running)")
         binance_bal  = self._fetch_exchange_balances(self._binance,  "Binance")
         coinbase_bal = self._fetch_exchange_balances(self._coinbase, "Coinbase")
         kraken_bal   = self._fetch_exchange_balances(self._kraken,   "Kraken")
@@ -273,7 +378,7 @@ class CryptoPortfolioService:
                 "coinbase": coinbase_bal,
                 "kraken":   kraken_bal,
             },
-            "holdings":      aggregated,          # {symbol: usd_value}
+            "holdings":      aggregated,
             "cash_usd":      round(cash_usd, 2),
             "crypto_value":  round(total_crypto, 2),
             "total_value":   round(total_value, 2),
@@ -282,6 +387,7 @@ class CryptoPortfolioService:
                 "coinbase": self._coinbase is not None,
                 "kraken":   self._kraken   is not None,
             },
+            "source": "direct",
         }
 
     # ── Portfolio optimization ───────────────────────────────────────────────

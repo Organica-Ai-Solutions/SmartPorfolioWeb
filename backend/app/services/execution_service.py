@@ -76,16 +76,18 @@ class OrderSlice:
 
 @dataclass
 class ExecutionOrder:
+    # Required fields (no defaults) must come first
     order_id: str
     symbol: str
     side: OrderSide
     total_quantity: float
     algorithm: ExecutionAlgorithm
     time_horizon: timedelta
+    created_at: datetime
+    # Optional fields with defaults
     max_participation_rate: float = 0.15
     price_limit: Optional[float] = None
     urgency: float = 1.0
-    created_at: datetime
     status: OrderStatus = OrderStatus.PENDING
     filled_quantity: float = 0.0
     avg_fill_price: float = 0.0
@@ -879,11 +881,55 @@ class ExecutionService:
             }
     
     async def _schedule_remaining_slices(self, slices: List[OrderSlice]):
-        """Schedule remaining slices for later execution."""
+        """Schedule remaining slices for deferred execution via asyncio background tasks.
+        Each slice fires at its scheduled_time; if the market is closed the slice is skipped
+        and logged so the parent order's execution record stays accurate.
+        """
+        if not slices:
+            return
+
+        async def _execute_at(slice_order: OrderSlice):
+            delay = (slice_order.scheduled_time - datetime.now()).total_seconds()
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+            # Skip silently outside NYSE hours (9:30–16:00 ET Mon–Fri)
+            from datetime import timezone as _tz
+            import zoneinfo
+            try:
+                et = datetime.now(zoneinfo.ZoneInfo("America/New_York"))
+            except Exception:
+                et = datetime.utcnow()          # fallback if tzdata not installed
+            market_open = (
+                et.weekday() < 5
+                and time(9, 30) <= et.time() <= time(16, 0)
+            )
+            if not market_open:
+                logger.warning(
+                    "Slice %s skipped — market closed at scheduled time %s",
+                    slice_order.slice_id, slice_order.scheduled_time.isoformat()
+                )
+                return
+
+            result = await self._execute_slice(slice_order)
+            if result.get("success"):
+                logger.info(
+                    "Scheduled slice %s executed on %s qty=%.4f",
+                    slice_order.slice_id, slice_order.venue, slice_order.quantity
+                )
+            else:
+                logger.error(
+                    "Scheduled slice %s failed: %s",
+                    slice_order.slice_id, result.get("error", "unknown")
+                )
+
         for slice_order in slices:
-            # In a real system, this would use a job scheduler
-            # For now, we'll just log the scheduling
-            logger.info(f"Scheduled slice {slice_order.slice_id} for {slice_order.scheduled_time}")
+            delay_s = max(0.0, (slice_order.scheduled_time - datetime.now()).total_seconds())
+            asyncio.create_task(_execute_at(slice_order))
+            logger.info(
+                "Queued slice %s for %s (in %.0fs)",
+                slice_order.slice_id, slice_order.scheduled_time.isoformat(), delay_s
+            )
     
     async def _get_current_price(self, symbol: str) -> float:
         """Get current market price for a symbol."""

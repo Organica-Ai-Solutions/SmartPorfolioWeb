@@ -440,7 +440,8 @@ class DynamicAllocationService:
                         continue
                     
                     # Calculate momentum indicators
-                    close_prices = data['Close']
+                    # squeeze() handles yfinance returning DataFrame with multi-level cols
+                    close_prices = data['Close'].squeeze()
                     
                     # Moving averages
                     ma_20 = close_prices.rolling(window=20).mean()
@@ -509,12 +510,17 @@ class DynamicAllocationService:
                     
                     if data.empty:
                         continue
-                    
+
+                    # yfinance >=0.2 returns MultiIndex columns for single-ticker downloads
+                    close = data['Close']
+                    if isinstance(close, pd.DataFrame):
+                        close = close.iloc[:, 0]
+
                     # Calculate returns
-                    returns = data['Close'].pct_change().dropna()
-                    
-                    # Historical volatility (annualized)
-                    hist_volatility = returns.std() * np.sqrt(252)
+                    returns = close.pct_change().dropna()
+
+                    # Historical volatility (annualized) — ensure scalar
+                    hist_volatility = float(returns.std()) * np.sqrt(252)
                     
                     # Rolling volatilities
                     rolling_30d = returns.rolling(window=30).std() * np.sqrt(252)

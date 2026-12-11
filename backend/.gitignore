@@ -1,0 +1,12 @@
+.env
+*.env
+*.pyc
+__pycache__/
+*.egg-info/
+.venv/
+venv/
+*.log
+
+# local-only (added 2026-12-11)
+ml_models/*.pkl
+*.bak-*

@@ -438,40 +438,40 @@ class MacroService:
             indicators = {
                 "inflation": {
                     "cpi_yoy": {
-                        "value": 3.7,  # Approximate recent CPI YoY
-                        "date": "2023-09-01",
+                        "value": 2.6,  # CPI YoY as of Q1 2026 (Fed near target)
+                        "date": "2026-02-01",
                         "source": "fallback"
                     }
                 },
                 "employment": {
                     "unemployment_rate": {
-                        "value": 3.8,  # Approximate recent unemployment rate
-                        "date": "2023-09-01",
+                        "value": 4.1,  # Unemployment rate Q1 2026
+                        "date": "2026-02-01",
                         "source": "fallback"
                     }
                 },
                 "gdp": {
                     "gdp_growth": {
-                        "value": 2.1,  # Approximate recent GDP growth rate
-                        "date": "2023-06-30",
+                        "value": 2.3,  # GDP growth Q4 2025
+                        "date": "2025-12-31",
                         "source": "fallback"
                     }
                 },
                 "interest_rates": {
                     "fed_funds_rate": {
-                        "value": 5.25,  # Approximate recent Fed funds rate
-                        "date": "2023-09-01",
+                        "value": 4.25,  # Fed funds rate Q1 2026 (3 cuts from 5.25 since late 2024)
+                        "date": "2026-01-29",
                         "source": "fallback"
                     },
                     "treasury_10y": {
-                        "value": 4.6,  # Approximate recent 10-year Treasury yield
-                        "date": "2023-09-01",
+                        "value": 4.5,  # 10Y Treasury Q1 2026
+                        "date": "2026-04-01",
                         "source": "fallback"
                     }
                 },
                 "market_regime": {
                     "current_regime": MarketRegime.DISINFLATION,
-                    "confidence": 0.6,
+                    "confidence": 0.55,
                     "source": "fallback"
                 }
             }

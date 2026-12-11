@@ -381,8 +381,10 @@ class SentimentService:
                         continue
                     
                     # Calculate price change
-                    first_price = stock_data["Close"].iloc[0] if len(stock_data) > 0 else 0
-                    last_price = stock_data["Close"].iloc[-1] if len(stock_data) > 0 else 0
+                    # squeeze() handles yfinance multi-level DataFrame columns
+                    _close = stock_data["Close"].squeeze()
+                    first_price = float(_close.iloc[0]) if len(stock_data) > 0 else 0
+                    last_price = float(_close.iloc[-1]) if len(stock_data) > 0 else 0
                     
                     if first_price == 0:
                         price_change = 0

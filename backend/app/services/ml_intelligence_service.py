@@ -150,11 +150,14 @@ class MLIntelligenceService:
         self._feature_cache = {}
         self._prediction_cache = {}
         self._regime_cache = None
-        
+
         # Initialize scalers
         self.feature_scaler = StandardScaler()
         self.target_scaler = MinMaxScaler()
-        
+
+        # Load any previously trained models from disk on startup
+        self._load_all_models()
+
         # Model configurations
         self.model_configs = {
             ModelType.RANDOM_FOREST: {
@@ -430,7 +433,10 @@ class MLIntelligenceService:
             current_features = self._extract_regime_features(regime_data.tail(1))
             
             # Predict current regime
-            current_regime_idx = self.regime_model.predict([current_features])[0]
+            _x = [current_features]
+            if hasattr(self.regime_model, 'scaler'):
+                _x = self.regime_model.scaler.transform(_x)   # model was fit on scaled features
+            current_regime_idx = self.regime_model.predict(_x)[0]
             regime_probs = await self._get_regime_probabilities(current_features)
             
             # Map to regime enum
@@ -819,6 +825,40 @@ class MLIntelligenceService:
         except Exception as e:
             logger.error(f"Error loading model {model_name}: {str(e)}")
             return None
+
+    def _load_all_models(self):
+        """Scan models_dir on startup and reload all persisted price prediction models."""
+        try:
+            if not self.models_dir.exists():
+                return
+            loaded = 0
+            for pkl_path in self.models_dir.glob("price_*_*.pkl"):
+                # filename pattern: price_{SYMBOL}_{horizon}.pkl
+                parts = pkl_path.stem.split("_", 1)   # ["price", "AAPL_1_day"]
+                if len(parts) < 2:
+                    continue
+                rest = parts[1]   # "AAPL_1_day"
+                # Split off the last two tokens as the horizon suffix (e.g. "1_day", "5_days")
+                for horizon in PredictionHorizon:
+                    suffix = horizon.value   # "1_day", "5_days", etc.
+                    if rest.endswith("_" + suffix):
+                        symbol = rest[: -(len(suffix) + 1)]   # strip "_1_day"
+                        model = self._load_model(pkl_path.stem)
+                        if model is not None:
+                            if symbol not in self.price_models:
+                                self.price_models[symbol] = {}
+                            self.price_models[symbol][horizon] = model
+                            loaded += 1
+                        break
+            if loaded:
+                logger.info(f"[ML] Loaded {loaded} price prediction models from disk")
+            # Reload regime model if saved
+            regime_model = self._load_model("regime_classifier")
+            if regime_model is not None:
+                self.regime_model = regime_model
+                logger.info("[ML] Regime classifier loaded from disk")
+        except Exception as e:
+            logger.warning(f"[ML] Could not load persisted models: {e}")
     
     async def _get_current_features(self, symbol: str) -> Optional[pd.DataFrame]:
         """Get current feature data for prediction."""
@@ -1030,9 +1070,7 @@ class MLIntelligenceService:
             
         except Exception as e:
             logger.error(f"Error training regime model: {str(e)}")
-            # Return dummy model
-            from sklearn.cluster import KMeans
-            return KMeans(n_clusters=8, random_state=42)
+            raise
     
     def _extract_regime_features(self, data: pd.DataFrame) -> np.ndarray:
         """Extract regime features from data."""

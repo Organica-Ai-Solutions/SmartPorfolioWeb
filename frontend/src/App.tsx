@@ -322,7 +322,7 @@ function App() {
       
       // Validate Alpaca settings
       if (!alpacaSettings?.apiKey || !alpacaSettings?.secretKey) {
-        setError('Alpaca API keys are required for paper trading. Please configure them in Settings.');
+        setError('Alpaca API keys are required. Please configure them in Settings.');
         setSettingsOpen(true);
         setLoading(false);
         return;
@@ -342,29 +342,33 @@ function App() {
         return;
       }
 
-      // Use the AI rebalance explanation endpoint
-      const response = await axios.post(`${API_URL}/ai-rebalance-explanation`, {
+      // Call the rebalance endpoint
+      const response = await axios.post(`${API_URL}/rebalance-portfolio`, {
         allocations: analysis.allocations,
-        discrete_allocation: analysis.discrete_allocation,
-        alpaca_api_key: alpacaSettings.apiKey,
-        alpaca_secret_key: alpacaSettings.secretKey,
-        use_paper_trading: alpacaSettings.isPaper,
-        portfolio_value: 10000 // Default paper trading value
+        investment_amount: 0,       // backend uses live account equity
+        current_positions: {},       // backend fetches live from Alpaca
+        target_positions: {},        // backend calculates from allocations
+        rebalance_threshold: 0.05,
+        api_key: alpacaSettings.apiKey,
+        secret_key: alpacaSettings.secretKey,
+        paper: alpacaSettings.isPaper,
       });
-      
+
       console.log('Rebalancing response:', response.data);
-      
+
       // Validate rebalance result
-      if (!response.data || !response.data.orders) {
+      if (!response.data || !response.data.trades) {
         setError('Invalid rebalance response from server. Please try again.');
         setLoading(false);
         return;
       }
 
-      setRebalanceResult(response.data);
+      // Normalize to the shape the rest of the UI expects
+      setRebalanceResult({ ...response.data, orders: response.data.trades });
       
       // Show success message
-      setError('Portfolio rebalanced successfully! Check the orders tab for details.');
+      const tradeCount = response.data.trades?.length ?? 0;
+      setError(`Portfolio rebalanced: ${tradeCount} order(s) placed. Check the orders tab for details.`);
       
     } catch (err: any) {
       console.error('Rebalance error:', err);

@@ -90,9 +90,7 @@ required_env_vars = [
 
 missing_vars = [var for var in required_env_vars if not os.getenv(var)]
 if missing_vars:
-    raise ValueError(
-    f"Missing required environment variables: {
-        ', '.join(missing_vars)}")
+    raise ValueError(f"Missing required environment variables: {', '.join(missing_vars)}")
 
 # Initialize FastAPI app
 app = FastAPI(
@@ -203,16 +201,19 @@ class HealthCheck(BaseModel):
     integrations: Optional[Dict[str, str]] = None
 
 
-def _ping_sibling(url: str, timeout: int = 2) -> str:
+def _ping_sibling(url: str, timeout: int = 5) -> str:
     """Quick GET to a sibling service health endpoint. Returns status string."""
     import urllib.request as _ur
     try:
         with _ur.urlopen(url, timeout=timeout) as r:
             import json as _json
             d = _json.loads(r.read())
-            return d.get("status", "unknown")
-    except Exception:
-        return "unreachable"
+            # Accept "status", "message" (ARB root), or any 200 response as healthy
+            val = d.get("status", d.get("message", "healthy"))
+            # Normalise "ok" / "running" → "ok" so dashboard shows green
+            return "ok" if val in ("ok", "running", "healthy") else val
+    except Exception as e:
+        return f"unreachable ({type(e).__name__})"
 
 
 @app.get("/health", response_model=HealthCheck)
@@ -224,7 +225,7 @@ async def health_check():
             None, _ping_sibling, f"{os.getenv('ALPHACORTEX_URL', 'http://127.0.0.1:5000')}/ping"
         ),
         loop.run_in_executor(
-            None, _ping_sibling, f"{os.getenv('ARBITRAGE_URL', 'http://127.0.0.1:8000')}/api/health"
+            None, _ping_sibling, f"{os.getenv('ARBITRAGE_URL', 'http://127.0.0.1:8000')}/"
         ),
     )
     return {
@@ -392,10 +393,7 @@ async def get_account():
     try:
         # Get trading credentials based on mode
         creds = get_trading_credentials()
-        logger.info(
-    f"Using trading mode: {
-        'paper' if creds['is_paper'] else 'live'}")
-
+        logger.info(f"Using trading mode: {creds.get('mode', 'unknown')}")
         if not creds["api_key"] or not creds["secret_key"]:
             logger.error("Missing API credentials")
             raise HTTPException(
@@ -413,12 +411,10 @@ async def get_account():
             )
         except Exception as client_error:
             logger.error(
-    f"Failed to initialize trading client: {
-        str(client_error)}")
+                f"Failed to initialize trading client: {str(client_error)}")
             raise HTTPException(
                 status_code=500,
-                detail=f"Failed to initialize trading client: {
-    str(client_error)}"
+                detail=f"Failed to initialize trading client: {str(client_error)}"
             )
 
         # Get account data with retries
@@ -723,8 +719,7 @@ def optimize_portfolio(
                     ].iloc[-1]
                 except Exception as price_error:
                     print(
-    f"Error getting price for {ticker}: {
-        str(price_error)}")
+    f"Error getting price for {ticker}: {str(price_error)}")
                     latest_prices[ticker] = 100.0  # Placeholder value
 
             # Calculate discrete allocation with $10,000 portfolio value
@@ -1438,14 +1433,17 @@ async def rebalance_portfolio(allocation: RebalanceRequest):
                 
                 if abs(difference) > (allocation.rebalance_threshold or 0.05) * target_value:
                     # Get current crypto price
-                    request = CryptoBarsRequest(
-                        symbol_or_symbols=symbol,
-                        timeframe=TimeFrame.Minute,
-                        start=datetime.now() - timedelta(minutes=5),
-                        end=datetime.now()
-                    )
-                    bars = crypto_client.get_crypto_bars(request)
-                    price = float(bars[symbol][-1].close)
+                    # Use crypto_portfolio_service for price (crypto_client not initialized here)
+                    price = crypto_portfolio_service.get_price(symbol) if hasattr(crypto_portfolio_service, 'get_price') else 0.0
+                    if not price:
+                        # Fallback: yfinance price
+                        import yfinance as _yf
+                        _ticker = _yf.Ticker(f"{symbol}-USD")
+                        _hist = _ticker.history(period="1d", interval="1m")
+                        price = float(_hist["Close"].iloc[-1]) if not _hist.empty else 0.0
+                    if not price:
+                        logger.warning("[rebalance] Cannot determine price for %s — skipping", symbol)
+                        continue
 
                     # Cap order size to MAX_SINGLE_ORDER_USD
                     order_notional = min(abs(difference), max_single_order)
@@ -1640,7 +1638,7 @@ async def sp_unified_status():
     loop = asyncio.get_running_loop()
     ac_status, arb_status = await asyncio.gather(
         loop.run_in_executor(None, _ping, f"{os.getenv('ALPHACORTEX_URL','http://127.0.0.1:5000')}/ping"),
-        loop.run_in_executor(None, _ping, f"{os.getenv('ARBITRAGE_URL','http://127.0.0.1:8000')}/api/health"),
+        loop.run_in_executor(None, _ping, f"{os.getenv('ARBITRAGE_URL','http://127.0.0.1:8000')}/"),
     )
 
     return {
@@ -1657,11 +1655,15 @@ async def sp_unified_status():
                 "cash_usd":     crypto.get("cash_usd", 0),
                 "crypto_value": crypto.get("crypto_value", 0),
                 "total_value":  crypto.get("total_value", 0),
+                "exchanges":    crypto.get("exchanges", {}),
+                "source":       crypto.get("source", "unknown"),
             },
             "services": {
                 "alphacortex":      ac_status,
                 "arbitragemachine": arb_status,
             },
+            "auto_rebalance": _AUTO_REBALANCE,
+            "note": "auto_rebalance=false: AlphaCortex+ArbitrageMachine own capital; SP monitors only",
         },
     }
 
@@ -1675,6 +1677,7 @@ async def sp_unified_status():
 #     executing the trade itself.
 
 import urllib.request as _signal_ur
+import urllib.error as _signal_ur_error
 import json as _signal_json
 import threading as _signal_th
 
@@ -1698,16 +1701,99 @@ _REBALANCE_INTERVAL = int(os.getenv("SP_REBALANCE_INTERVAL_S", "1800"))
 # Signal weight boost applied when AC sends a buy/sell signal (default 5%)
 _SIGNAL_BOOST = float(os.getenv("SP_SIGNAL_BOOST", "0.05"))
 
+# ── Multi-system coordination flags ───────────────────────────────────────────
+# SP_AUTO_REBALANCE=false → monitor portfolio and compute plans, but NEVER place
+# rebalance orders automatically. Manual /internal/rebalance-now still works.
+# Set to false when AlphaCortex and ArbitrageMachine are actively trading the
+# same capital — prevents SP from competing with their positions.
+_AUTO_REBALANCE = os.getenv("SP_AUTO_REBALANCE", "true").lower() == "true"
+
 # In-memory signal overrides: {asset: boost_delta} decays after one rebalance cycle
 _signal_overrides: Dict[str, float] = {}
 _signal_lock = _signal_th.Lock()
 
 
+def _get_arb_active_symbols() -> set:
+    """
+    Query ArbitrageMachine pipeline status for symbols with open positions.
+    Returns set of base asset strings (e.g. {"BTC", "ETH"}) currently reserved
+    by AlphaCortex or ArbitrageMachine so SP doesn't cross their trades.
+    Returns empty set on failure — don't block SP on ARB unavailability.
+    """
+    if not _ARB_KEY_SP:
+        return set()
+    try:
+        req = _signal_ur.Request(
+            f"{_ARB_URL_SP}/api/pipeline/status",
+            headers={"X-API-Key": _ARB_KEY_SP},
+            method="GET",
+        )
+        with _signal_ur.urlopen(req, timeout=3) as r:
+            data = _signal_json.loads(r.read())
+        positions = data.get("position_ledger", {}).get("positions", {})
+        # positions is {symbol: {...}} e.g. {"BTC/USDC": {...}}
+        return {sym.split("/")[0].upper() for sym in positions.keys()}
+    except Exception:
+        return set()
+
+
 def _arb_directional(symbol: str, side: str, notional_usd: float, reason: str) -> Optional[Dict]:
-    """Send a directional trade to ArbitrageMachine. Returns fill dict or None if unavailable."""
+    """
+    Route a rebalance trade through the ArbitrageMachine unified pipeline.
+
+    Flow: POST /api/pipeline/signal → DecisionEngine (conflict + capital check)
+          → hot-path execute → _execute_directional_trade → ccxt order.
+
+    Falls back to /api/directional-trade if pipeline endpoint returns 404
+    (old server version compatibility).
+    """
     if not _ARB_KEY_SP:
         logger.debug("[sp-rebalance] INTERNAL_API_KEY not set — cannot route to ArbitrageMachine")
         return None
+
+    headers = {"Content-Type": "application/json", "X-API-Key": _ARB_KEY_SP}
+
+    # Try pipeline first (unified decision engine)
+    try:
+        base = symbol.split("/")[0]  # BTC from BTC/USDC
+        pipeline_body = _signal_json.dumps({
+            "strategy":             "rebalance",
+            "symbol":               symbol,
+            "action":               side,
+            "buy_exchange":         "coinbaseadvanced",
+            "sell_exchange":        "coinbaseadvanced",
+            "confidence":           0.82,       # rebalance signals are high-confidence by design
+            "capital_required_usd": notional_usd,
+            "risk_score":           0.2,        # low risk — drift-based, not speculative
+            "source":               "smartportfolio",
+            "metadata":             {"reason": reason, "asset": base},
+        }).encode()
+        req = _signal_ur.Request(
+            f"{_ARB_URL_SP}/api/pipeline/signal",
+            data=pipeline_body,
+            headers=headers,
+            method="POST",
+        )
+        with _signal_ur.urlopen(req, timeout=15) as r:
+            resp = _signal_json.loads(r.read())
+            logger.info("[sp-rebalance] Pipeline signal %s %s $%.2f -> %s",
+                        side, symbol, notional_usd, resp.get("status"))
+            return resp
+    except _signal_ur_error.HTTPError as e:
+        if e.code != 404:
+            # ARB answered but refused (auth, validation, 5xx). Falling back to a
+            # direct trade would bypass the pipeline's risk gates — don't.
+            logger.warning("[sp-rebalance] Pipeline signal rejected (HTTP %s) — not trading", e.code)
+            return None
+        logger.info("[sp-rebalance] Pipeline endpoint missing (old ARB) — using directional-trade")
+    except Exception as e:
+        # Timeout / connection error: the signal may still have been accepted.
+        # Never fall back to a direct trade here — that risks a double order and
+        # bypasses the pipeline's crash guard + capital checks.
+        logger.warning("[sp-rebalance] Pipeline signal failed (%s) — not trading this cycle", e)
+        return None
+
+    # Fallback: direct execution endpoint — ONLY for an old ARB without the pipeline (404)
     try:
         body = _signal_json.dumps({
             "symbol": symbol, "side": side,
@@ -1718,7 +1804,7 @@ def _arb_directional(symbol: str, side: str, notional_usd: float, reason: str) -
         req = _signal_ur.Request(
             f"{_ARB_URL_SP}/api/directional-trade",
             data=body,
-            headers={"Content-Type": "application/json", "X-API-Key": _ARB_KEY_SP},
+            headers=headers,
             method="POST",
         )
         with _signal_ur.urlopen(req, timeout=15) as r:
@@ -1745,8 +1831,19 @@ def _run_crypto_rebalance():
             logger.error("[sp-rebalance] Cycle error: %s", e)
 
 
-def _do_rebalance_cycle():
-    """One rebalance cycle — separated so it can be triggered on-demand."""
+def _do_rebalance_cycle(force: bool = False):
+    """
+    One rebalance cycle — separated so it can be triggered on-demand.
+
+    When SP_AUTO_REBALANCE=false (or _AUTO_REBALANCE is False and force=False):
+      - Fetches balances and computes the rebalance plan
+      - Logs what WOULD be traded
+      - Does NOT call _arb_directional — no orders are placed
+      - Reason: AlphaCortex + ArbitrageMachine are actively trading the same
+        capital; SP auto-rebalancing would conflict with their open positions.
+
+    Use force=True (from /internal/rebalance-now) only when explicitly requested.
+    """
     try:
         balances = crypto_portfolio_service.get_all_balances()
     except Exception as e:
@@ -1798,18 +1895,45 @@ def _do_rebalance_cycle():
         logger.debug("[sp-rebalance] Portfolio within tolerance — no trades needed")
         return
 
-    logger.info("[sp-rebalance] Rebalance cycle: %d trade(s) to execute, total=$%.2f",
+    # ── Multi-system mode: when auto-rebalance is disabled, only log the plan ──
+    should_execute = _AUTO_REBALANCE or force
+    if not should_execute:
+        logger.info(
+            "[sp-rebalance] AUTO_REBALANCE=false — plan computed but NOT executing "
+            "(AlphaCortex + ArbitrageMachine own the capital). %d trade(s) would fire:",
+            len(trades),
+        )
+        for symbol, side, notional, asset, cur_w, tgt_w in trades:
+            logger.info("[sp-rebalance]   PLAN: %s %s $%.2f (cur=%.1f%% tgt=%.1f%%)",
+                        side.upper(), symbol, notional, cur_w * 100, tgt_w * 100)
+        return
+
+    # ── Check ARB/AC active positions before each trade ───────────────────────
+    # If another system already has an open position in a symbol, skip that leg.
+    active_symbols = _get_arb_active_symbols()
+    if active_symbols:
+        logger.info("[sp-rebalance] ARB/AC active positions: %s — will skip those legs",
+                    active_symbols)
+
+    logger.info("[sp-rebalance] Rebalance cycle: %d trade(s) queued, total=$%.2f",
                 len(trades), sum(t[2] for t in trades))
 
     for symbol, side, notional, asset, cur_w, tgt_w in trades:
+        if asset in active_symbols:
+            logger.warning(
+                "[sp-rebalance] SKIP %s %s — %s has open position in ARB/AC pipeline "
+                "(multi-system conflict avoidance)",
+                side.upper(), symbol, asset,
+            )
+            continue
+
         logger.info("[sp-rebalance] %s %s $%.2f (cur=%.1f%% -> tgt=%.1f%%)",
                     side.upper(), symbol, notional, cur_w * 100, tgt_w * 100)
         result = _arb_directional(symbol, side, notional,
                                   f"rebalance drift {(tgt_w - cur_w)*100:+.1f}%")
         if result:
-            logger.info("[sp-rebalance] %s filled: qty=%.6f price=$%.2f via %s",
-                        symbol, result.get("filled_qty", 0),
-                        result.get("filled_price", 0), result.get("exchange", "?"))
+            logger.info("[sp-rebalance] %s routed: status=%s",
+                        symbol, result.get("status", "?"))
         else:
             logger.info("[sp-rebalance] %s — ArbitrageMachine unavailable, trade skipped", symbol)
 
@@ -1850,11 +1974,16 @@ async def receive_crypto_signal(req: CryptoSignalRequest):
                 req.action.upper(), req.symbol, req.confidence, req.source, boost * 100)
 
     # High-confidence signal: trigger an immediate rebalance (non-blocking)
-    immediate = req.confidence >= 0.85
+    # Only fires if SP_AUTO_REBALANCE=true — when disabled, AC and ARB handle their
+    # own execution; SP just queues the weight override for monitoring/reference.
+    immediate = req.confidence >= 0.85 and _AUTO_REBALANCE
     if immediate:
         loop = asyncio.get_event_loop()
         loop.run_in_executor(None, _do_rebalance_cycle)
         logger.info("[sp-signal] High confidence — immediate rebalance triggered")
+    elif req.confidence >= 0.85:
+        logger.info("[sp-signal] High confidence signal — weight override queued "
+                    "(immediate rebalance suppressed: SP_AUTO_REBALANCE=false)")
 
     return {
         "accepted": True,
@@ -1867,10 +1996,15 @@ async def receive_crypto_signal(req: CryptoSignalRequest):
 
 @app.post("/internal/rebalance-now")
 async def trigger_rebalance_now():
-    """Force an immediate rebalance cycle (for testing or manual trigger)."""
+    """
+    Force an immediate rebalance cycle (manual trigger only).
+    Bypasses SP_AUTO_REBALANCE=false — use this only when you want SP to
+    intentionally override AlphaCortex/ArbitrageMachine and rebalance now.
+    Still skips symbols with active ARB/AC pipeline positions.
+    """
     loop = asyncio.get_event_loop()
-    loop.run_in_executor(None, _do_rebalance_cycle)
-    return {"status": "rebalance cycle triggered"}
+    loop.run_in_executor(None, lambda: _do_rebalance_cycle(force=True))
+    return {"status": "rebalance cycle triggered (force=True)", "auto_rebalance": _AUTO_REBALANCE}
 
 
 # Start background rebalance loop at module load
@@ -1878,7 +2012,13 @@ _rebalance_thread = _signal_th.Thread(
     target=_run_crypto_rebalance, daemon=True, name="sp-rebalance-loop"
 )
 _rebalance_thread.start()
-logger.info("[sp-rebalance] Rebalance loop thread started")
+logger.info(
+    "[sp-rebalance] Rebalance loop started | auto_rebalance=%s | "
+    "AlphaCortex+ArbitrageMachine are %s capital — SP is in %s mode",
+    _AUTO_REBALANCE,
+    "sharing" if not _AUTO_REBALANCE else "not sharing",
+    "MONITOR-ONLY (no auto orders)" if not _AUTO_REBALANCE else "AUTO-REBALANCE",
+)
 
 
 # ── Crypto portfolio endpoints ────────────────────────────────────────────────
