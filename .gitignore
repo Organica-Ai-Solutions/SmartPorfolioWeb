@@ -79,3 +79,4 @@ htmlcov/
 .coverage.*
 coverage.xml
 *.cover 
+*.pyc
